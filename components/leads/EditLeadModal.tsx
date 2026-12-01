@@ -27,6 +27,7 @@ export function EditLeadModal({ isOpen, onClose, lead }: EditLeadModalProps) {
     propertyType: 'Apartment' as PropertyType,
     leadSource: 'Website' as LeadSource,
     status: 'New' as LeadStatus,
+    lostReason: '',
     priority: 'Medium' as LeadPriority,
     assignedAgentId: '',
     followUpDate: '',
@@ -45,6 +46,7 @@ export function EditLeadModal({ isOpen, onClose, lead }: EditLeadModalProps) {
         propertyType: lead.propertyType,
         leadSource: lead.leadSource,
         status: lead.status,
+        lostReason: lead.lostReason || '',
         priority: lead.priority,
         assignedAgentId: lead.assignedAgentId || '',
         followUpDate: lead.followUpDate || '',
@@ -53,11 +55,13 @@ export function EditLeadModal({ isOpen, onClose, lead }: EditLeadModalProps) {
     }
   }, [lead]);
 
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
     setFormData((prev) => ({ ...prev, [e.target.name]: e.target.value }));
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!lead) return;
 
@@ -66,11 +70,12 @@ export function EditLeadModal({ isOpen, onClose, lead }: EditLeadModalProps) {
       return;
     }
 
+    setIsSubmitting(true);
     try {
       const selectedProp = properties.find((p) => p.id === formData.interestedPropertyId);
       const selectedAgent = agents.find((a) => a.id === formData.assignedAgentId);
 
-      updateLead(lead.id, {
+      await updateLead(lead.id, {
         name: formData.name.trim(),
         mobile: formData.mobile.trim(),
         email: formData.email.trim(),
@@ -81,6 +86,7 @@ export function EditLeadModal({ isOpen, onClose, lead }: EditLeadModalProps) {
         propertyType: formData.propertyType,
         leadSource: formData.leadSource,
         status: formData.status,
+        lostReason: formData.status === 'Lost' ? (formData.lostReason.trim() || null) : null,
         priority: formData.priority,
         assignedAgentId: selectedAgent?.id,
         assignedAgentName: selectedAgent?.name,
@@ -88,10 +94,12 @@ export function EditLeadModal({ isOpen, onClose, lead }: EditLeadModalProps) {
         remarks: formData.remarks.trim(),
       });
 
-      success('Lead Updated', `Details for ${formData.name} updated successfully.`);
+      success('Lead Updated', `Details for ${formData.name} saved to Firestore.`);
       onClose();
     } catch (err) {
-      error('Error', 'Failed to update lead');
+      error('Update Failed', err instanceof Error ? err.message : 'Failed to save changes to Firestore.');
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -261,6 +269,22 @@ export function EditLeadModal({ isOpen, onClose, lead }: EditLeadModalProps) {
           </div>
         </div>
 
+        {formData.status === 'Lost' && (
+          <div>
+            <label className="block text-xs font-semibold text-rose-700 mb-1">
+              Lost Reason (Why customer is not interested)
+            </label>
+            <input
+              type="text"
+              name="lostReason"
+              placeholder="e.g. Budget Constraint, Chose Competitor Project, Location Mismatch..."
+              value={formData.lostReason}
+              onChange={handleChange}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-rose-200 bg-rose-50/40 focus:border-[#C59B63] focus:ring-1 focus:ring-[#C59B63] outline-none"
+            />
+          </div>
+        )}
+
         <div>
           <label className="block text-xs font-semibold text-slate-700 mb-1">Remarks</label>
           <textarea
@@ -273,10 +297,12 @@ export function EditLeadModal({ isOpen, onClose, lead }: EditLeadModalProps) {
         </div>
 
         <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
-          <Button type="button" variant="outline" onClick={onClose}>
+          <Button type="button" variant="outline" onClick={onClose} disabled={isSubmitting}>
             Cancel
           </Button>
-          <Button type="submit">Update Lead</Button>
+          <Button type="submit" isLoading={isSubmitting}>
+            {isSubmitting ? 'Saving...' : 'Update Lead'}
+          </Button>
         </div>
       </form>
     </Modal>

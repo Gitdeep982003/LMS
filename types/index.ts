@@ -39,8 +39,11 @@ export interface LeadActivity {
 
 export interface Lead {
   id: string; // e.g. "LMS-1001"
+  customerCode?: string; // Display ID e.g. "LMS-1001"
+  monthKey?: string; // Partition key "YYYY-MM", e.g. "2026-11"
   name: string;
   mobile: string;
+  alternateMobile?: string | null;
   email: string;
   interestedPropertyId?: string;
   interestedPropertyName?: string;
@@ -49,15 +52,30 @@ export interface Lead {
   propertyType: PropertyType;
   leadSource: LeadSource;
   status: LeadStatus;
+  lostReason?: string | null; // Mandatory context when status === 'Lost'
   assignedAgentId?: string;
   assignedAgentName?: string;
+  assignedAt?: string | null;
   followUpDate?: string; // YYYY-MM-DD
   remarks: string;
   priority: LeadPriority;
   createdAt: string;
   updatedAt: string;
+  createdBy?: string;
   notes: LeadNote[];
   activities: LeadActivity[];
+}
+
+export type CustomerDocument = Lead;
+
+export interface MonthlyStats {
+  monthKey: string; // "YYYY-MM"
+  totalLeads: number;
+  unassignedCount: number;
+  totalBudgetValue: number;
+  bookedValue: number;
+  byStage: Record<LeadStatus, number>;
+  updatedAt: string;
 }
 
 export type PropertyStatus = 'Available' | 'Booked' | 'Sold' | 'Under Offer';

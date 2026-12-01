@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Users2,
   Plus,
@@ -19,6 +19,8 @@ import {
   ChevronLeft,
   ChevronRight,
   RotateCcw,
+  Database,
+  RefreshCw,
 } from 'lucide-react';
 import { useLmsStore } from '@/store/useLmsStore';
 import { useToast } from '@/components/ui/toast';
@@ -26,7 +28,7 @@ import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { StatusBadge, PriorityBadge } from '@/components/ui/badge';
 import { formatINR, formatDate } from '@/lib/utils';
-import { exportLeadsToCSV, parseLeadsCSV } from '@/lib/csv';
+import { exportLeadsToCSV } from '@/lib/csv';
 import { AddLeadModal } from '@/components/leads/AddLeadModal';
 import { EditLeadModal } from '@/components/leads/EditLeadModal';
 import { LeadDetailsDrawer } from '@/components/leads/LeadDetailsDrawer';
@@ -39,12 +41,57 @@ import { DateRangeFilter, DateRangeValue } from '@/components/ui/DateRangeFilter
 import { Lead, LeadStatus, LeadSource, PropertyType } from '@/types';
 
 export default function LeadsPage() {
-  const { leads, agents, deleteLead, importLeads } = useLmsStore();
+  const {
+    leads,
+    agents,
+    monthlyStats,
+    selectedMonthKey,
+    isLoadingCustomers,
+    firestoreStatus,
+    firestoreError,
+    isDbEmpty,
+    fetchCustomersFromDb,
+    deleteLead,
+  } = useLmsStore();
   const { success, error, info } = useToast();
-  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Sync Firestore customers for the selected month partition on mount
+  useEffect(() => {
+    fetchCustomersFromDb(selectedMonthKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const monthOptions = useMemo(() => {
+    const keys = new Set<string>();
+    const now = new Date();
+    const curMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+    const prevDate = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const prevMonth = `${prevDate.getFullYear()}-${String(prevDate.getMonth() + 1).padStart(2, '0')}`;
+    keys.add(curMonth);
+    keys.add(prevMonth);
+    monthlyStats.forEach((s) => keys.add(s.monthKey));
+    leads.forEach((l) => {
+      if (l.monthKey) keys.add(l.monthKey);
+      else if (l.createdAt) keys.add(l.createdAt.slice(0, 7));
+    });
+    return Array.from(keys).sort((a, b) => b.localeCompare(a));
+  }, [monthlyStats, leads]);
+
+  const formatMonthLabel = (mk: string) => {
+    if (mk === 'ALL') return 'All Months';
+    const [y, m] = mk.split('-').map(Number);
+    if (!y || !m) return mk;
+    return new Date(y, m - 1, 1).toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
+  };
+
+  const handleMonthChange = (mk: string) => {
+    setCurrentPage(1);
+    fetchCustomersFromDb(mk);
+  };
 
   // Modals state
   const [isAddOpen, setIsAddOpen] = useState(false);
+  const [addModalTab, setAddModalTab] = useState<'manual' | 'import'>('manual');
   const [editingLead, setEditingLead] = useState<Lead | null>(null);
   const [viewingLead, setViewingLead] = useState<Lead | null>(null);
   const [deletingLead, setDeletingLead] = useState<Lead | null>(null);
@@ -130,34 +177,15 @@ export default function LeadsPage() {
     success('Export Complete', `${filteredLeads.length} leads exported to CSV.`);
   };
 
-  const handleImportFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      try {
-        const text = event.target?.result as string;
-        const parsed = parseLeadsCSV(text);
-        if (parsed.length === 0) {
-          error('Import Failed', 'No valid rows found in CSV.');
-          return;
-        }
-        const count = importLeads(parsed);
-        success('Import Successful', `${count} leads were added from CSV.`);
-      } catch (err) {
-        error('Import Error', 'Failed to parse CSV file.');
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
-  };
-
-  const handleDeleteConfirm = () => {
-    if (deletingLead) {
-      deleteLead(deletingLead.id);
-      success('Lead Deleted', `${deletingLead.name} was removed.`);
+  const handleDeleteConfirm = async () => {
+    if (!deletingLead) return;
+    const targetLead = deletingLead;
+    try {
+      await deleteLead(targetLead.id);
+      success('Lead Deleted', `${targetLead.name} was removed from Firestore.`);
       setDeletingLead(null);
+    } catch (err: any) {
+      error('Delete Failed', err?.message || `Could not delete ${targetLead.name} from Firestore.`);
     }
   };
 
@@ -177,16 +205,55 @@ export default function LeadsPage() {
       {/* Page Title & Action Bar */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="font-poppins text-2xl sm:text-3xl font-bold text-[#0C141F] tracking-tight flex items-center gap-2.5">
-            <Users2 className="w-6 h-6 text-[#C59B63]" />
-            <span>All Customers</span>
-          </h1>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-poppins text-2xl sm:text-3xl font-bold text-[#0C141F] tracking-tight flex items-center gap-2.5">
+              <Users2 className="w-6 h-6 text-[#C59B63]" />
+              <span>All Customers</span>
+            </h1>
+
+            {/* Firestore Month-Partition Sync Badge */}
+            <span
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${
+                firestoreStatus === 'error'
+                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                  : firestoreStatus === 'syncing' || isLoadingCustomers
+                  ? 'bg-[#FAF5EC] text-[#8C6228] border-[#E5D0A6]'
+                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+              }`}
+              title={firestoreError || 'Connected to Firestore'}
+            >
+              <Database className="w-3 h-3" />
+              <span>
+                {isLoadingCustomers || firestoreStatus === 'syncing'
+                  ? 'Syncing Firestore...'
+                  : firestoreStatus === 'error'
+                  ? 'Offline / Local Cache'
+                  : `Firestore • ${formatMonthLabel(selectedMonthKey)}`}
+              </span>
+            </span>
+          </div>
           <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
             View, filter, qualify, and assign prospective real estate buyers and investors.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
+          {/* Month Partition Selector (Queries only that month from Firestore) */}
+          <select
+            value={selectedMonthKey}
+            onChange={(e) => handleMonthChange(e.target.value)}
+            disabled={isLoadingCustomers}
+            className="h-9 px-3 text-xs rounded-xl border border-[#EAE4D9] focus:border-[#C59B63] focus:ring-1 focus:ring-[#C59B63] outline-none bg-[#FAF8F5] text-[#0C141F] font-semibold shadow-xs cursor-pointer"
+            title="Fetch customers partitioned by month from Firestore"
+          >
+            <option value="ALL">Partition: All Months</option>
+            {monthOptions.map((mk) => (
+              <option key={mk} value={mk}>
+                Month: {formatMonthLabel(mk)}
+              </option>
+            ))}
+          </select>
+
           <DateRangeFilter
             value={dateFilter}
             onChange={(val) => {
@@ -198,22 +265,17 @@ export default function LeadsPage() {
             align="right"
           />
 
-          {/* CSV Import Hidden Input */}
-          <input
-            type="file"
-            ref={fileInputRef}
-            accept=".csv"
-            onChange={handleImportFileChange}
-            className="hidden"
-          />
           <Button
             variant="outline"
             size="sm"
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => {
+              setAddModalTab('import');
+              setIsAddOpen(true);
+            }}
             className="gap-1.5 text-xs"
           >
             <Upload className="w-3.5 h-3.5" />
-            <span>Import CSV</span>
+            <span>Import CSV / Excel</span>
           </Button>
 
           <Button
@@ -228,7 +290,10 @@ export default function LeadsPage() {
 
           <Button
             size="sm"
-            onClick={() => setIsAddOpen(true)}
+            onClick={() => {
+              setAddModalTab('manual');
+              setIsAddOpen(true);
+            }}
             className="gap-1.5 shadow-sm text-xs"
           >
             <Plus className="w-4 h-4" />
@@ -236,6 +301,24 @@ export default function LeadsPage() {
           </Button>
         </div>
       </div>
+
+      {/* Firestore Status Notice Banner */}
+      {firestoreStatus === 'error' && firestoreError && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-rose-50/80 border border-rose-200 text-xs text-rose-800">
+          <div>
+            <strong>Firestore Sync Notice:</strong> {firestoreError}
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => fetchCustomersFromDb(selectedMonthKey)}
+            className="gap-1.5 text-xs border-rose-300 text-rose-800 hover:bg-rose-100 shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry Sync</span>
+          </Button>
+        </div>
+      )}
 
       {/* Filter and Search Bar Card */}
       <Card>
@@ -382,7 +465,7 @@ export default function LeadsPage() {
                         paginatedLeads.length > 0 &&
                         selectedLeadIds.length === paginatedLeads.length
                       }
-                      className="rounded border-slate-300 text-[#8C6228] focus:ring-blue-500"
+                      className="rounded border-slate-300 text-[#8C6228] focus:ring-[#C59B63]"
                     />
                   </th>
                   <th className="py-3 px-3">Lead ID & Name</th>
@@ -398,8 +481,21 @@ export default function LeadsPage() {
               <tbody className="divide-y divide-slate-100">
                 {paginatedLeads.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="py-12 text-center text-slate-400">
-                      No leads match the selected filters or search query.
+                    <td colSpan={9} className="py-14 text-center text-stone-500">
+                      {isLoadingCustomers ? (
+                        <span>Loading customers from Firestore...</span>
+                      ) : leads.length === 0 ? (
+                        <div className="space-y-2.5">
+                          <p className="text-sm font-semibold text-[#0C141F]">
+                            No customer records found in Firestore{selectedMonthKey !== 'ALL' ? ` for ${formatMonthLabel(selectedMonthKey)}` : ''}.
+                          </p>
+                          <p className="text-xs text-stone-500">
+                            Click <strong>+ Add New Lead</strong> or <strong>Import CSV</strong> to add live customers.
+                          </p>
+                        </div>
+                      ) : (
+                        <span>No customers match the selected filters or search query.</span>
+                      )}
                     </td>
                   </tr>
                 ) : (
@@ -418,7 +514,7 @@ export default function LeadsPage() {
                             type="checkbox"
                             checked={isSelected}
                             onChange={() => handleSelectOne(lead.id)}
-                            className="rounded border-slate-300 text-[#8C6228] focus:ring-blue-500"
+                            className="rounded border-slate-300 text-[#8C6228] focus:ring-[#C59B63]"
                           />
                         </td>
                         <td className="py-3 px-3">
@@ -455,6 +551,11 @@ export default function LeadsPage() {
                         </td>
                         <td className="py-3 px-3">
                           <StatusBadge status={lead.status} />
+                          {lead.status === 'Lost' && lead.lostReason && (
+                            <span className="block text-[10px] text-rose-600 mt-0.5 truncate max-w-[120px]" title={lead.lostReason}>
+                              {lead.lostReason}
+                            </span>
+                          )}
                         </td>
                         <td className="py-3 px-3">
                           {lead.assignedAgentName ? (
@@ -548,7 +649,11 @@ export default function LeadsPage() {
       </Card>
 
       {/* Modals & Slide-out Drawers */}
-      <AddLeadModal isOpen={isAddOpen} onClose={() => setIsAddOpen(false)} />
+      <AddLeadModal
+        isOpen={isAddOpen}
+        onClose={() => setIsAddOpen(false)}
+        initialTab={addModalTab}
+      />
       <EditLeadModal
         isOpen={!!editingLead}
         onClose={() => setEditingLead(null)}

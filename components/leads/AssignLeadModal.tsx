@@ -18,24 +18,31 @@ export function AssignLeadModal({ isOpen, onClose, leadIds }: AssignLeadModalPro
   const { agents, assignLead, bulkAssignLeads } = useLmsStore();
   const { success, error } = useToast();
   const [selectedAgentId, setSelectedAgentId] = useState(agents[0]?.id || '');
+  const [isAssigning, setIsAssigning] = useState(false);
 
   const selectedAgent = agents.find((a) => a.id === selectedAgentId);
 
-  const handleAssign = () => {
+  const handleAssign = async () => {
     if (!selectedAgent) {
       error('Error', 'Please choose an agent');
       return;
     }
 
-    if (leadIds.length === 1) {
-      assignLead(leadIds[0], selectedAgent.id, selectedAgent.name);
-      success('Lead Assigned', `Lead successfully assigned to ${selectedAgent.name}`);
-    } else {
-      bulkAssignLeads(leadIds, selectedAgent.id, selectedAgent.name);
-      success('Bulk Assigned', `${leadIds.length} leads successfully assigned to ${selectedAgent.name}`);
+    setIsAssigning(true);
+    try {
+      if (leadIds.length === 1) {
+        await assignLead(leadIds[0], selectedAgent.id, selectedAgent.name);
+        success('Lead Assigned', `Lead assigned to ${selectedAgent.name} & saved to Firestore.`);
+      } else {
+        await bulkAssignLeads(leadIds, selectedAgent.id, selectedAgent.name);
+        success('Bulk Assigned', `${leadIds.length} leads assigned to ${selectedAgent.name} & saved to Firestore.`);
+      }
+      onClose();
+    } catch (err) {
+      error('Assignment Failed', err instanceof Error ? err.message : 'Unable to save assignment to Firestore.');
+    } finally {
+      setIsAssigning(false);
     }
-
-    onClose();
   };
 
   return (
@@ -62,7 +69,7 @@ export function AssignLeadModal({ isOpen, onClose, leadIds }: AssignLeadModalPro
                   onClick={() => setSelectedAgentId(ag.id)}
                   className={`p-3 rounded-xl border cursor-pointer transition-all flex items-center justify-between ${
                     isSelected
-                      ? 'border-[#C59B63] bg-[#FAF5EC]/50 ring-1 ring-blue-500'
+                      ? 'border-[#C59B63] bg-[#FAF5EC]/50 ring-1 ring-[#C59B63]'
                       : 'border-slate-200 hover:border-slate-300 bg-white'
                   }`}
                 >
@@ -110,12 +117,12 @@ export function AssignLeadModal({ isOpen, onClose, leadIds }: AssignLeadModalPro
         )}
 
         <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
-          <Button variant="outline" onClick={onClose}>
+          <Button variant="outline" onClick={onClose} disabled={isAssigning}>
             Cancel
           </Button>
-          <Button onClick={handleAssign} className="gap-1.5">
-            <UserCheck className="w-4 h-4" />
-            <span>Confirm Assignment</span>
+          <Button onClick={handleAssign} isLoading={isAssigning} className="gap-1.5">
+            {!isAssigning && <UserCheck className="w-4 h-4" />}
+            <span>{isAssigning ? 'Assigning...' : 'Confirm Assignment'}</span>
           </Button>
         </div>
       </div>

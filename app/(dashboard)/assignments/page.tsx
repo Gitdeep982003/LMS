@@ -22,8 +22,13 @@ import { formatINR, formatDate } from '@/lib/utils';
 import { AssignLeadModal } from '@/components/leads/AssignLeadModal';
 
 export default function LeadAssignmentPage() {
-  const { leads, agents, assignLead } = useLmsStore();
+  const { leads, agents, assignLead, fetchCustomersFromDb } = useLmsStore();
   const { success, error } = useToast();
+
+  React.useEffect(() => {
+    fetchCustomersFromDb('ALL');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const [search, setSearch] = useState('');
   const [selectedAgentFilter, setSelectedAgentFilter] = useState<string>('ALL');
@@ -69,11 +74,15 @@ export default function LeadAssignmentPage() {
     }
   };
 
-  const handleQuickReassign = (leadId: string, agentId: string) => {
+  const handleQuickReassign = async (leadId: string, agentId: string) => {
     const agent = agents.find((a) => a.id === agentId);
     if (!agent) return;
-    assignLead(leadId, agent.id, agent.name);
-    success('Assigned', `Lead assigned to ${agent.name}`);
+    try {
+      await assignLead(leadId, agent.id, agent.name);
+      success('Assigned', `Lead assigned to ${agent.name} & saved to Firestore.`);
+    } catch (err) {
+      error('Assignment Failed', err instanceof Error ? err.message : 'Unable to save assignment to Firestore.');
+    }
   };
 
   return (

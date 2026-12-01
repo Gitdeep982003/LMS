@@ -35,10 +35,15 @@ import { DateRangeFilter, DateRangeValue } from '@/components/ui/DateRangeFilter
 import { Lead } from '@/types';
 
 export default function DashboardPage() {
-  const { leads, followUps, siteVisits, bookings, agents, currentUser } = useLmsStore();
+  const { leads, followUps, siteVisits, bookings, agents, currentUser, fetchCustomersFromDb } = useLmsStore();
   const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
   const [isAddLeadOpen, setIsAddLeadOpen] = useState(false);
   const [dateFilter, setDateFilter] = useState<DateRangeValue>({ preset: 'all' });
+
+  React.useEffect(() => {
+    fetchCustomersFromDb('ALL');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Role detection
   const isExecutive = currentUser.role === 'Sales Executive';

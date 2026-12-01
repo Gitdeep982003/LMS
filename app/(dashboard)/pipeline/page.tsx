@@ -13,6 +13,8 @@ import {
   ChevronRight,
   Sparkles,
   GripVertical,
+  RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 import { useLmsStore } from '@/store/useLmsStore';
 import { useToast } from '@/components/ui/toast';
@@ -46,8 +48,20 @@ const PIPELINE_COLUMNS: PipelineColumn[] = [
 ];
 
 export default function PipelinePage() {
-  const { leads, updateLeadStatus, agents } = useLmsStore();
-  const { success } = useToast();
+  const {
+    leads,
+    updateLeadStatus,
+    agents,
+    fetchCustomersFromDb,
+    firestoreStatus,
+    firestoreError,
+  } = useLmsStore();
+  const { success, error: toastError } = useToast();
+
+  React.useEffect(() => {
+    fetchCustomersFromDb('ALL');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const [search, setSearch] = useState('');
   const [selectedAgent, setSelectedAgent] = useState('ALL');
@@ -56,6 +70,7 @@ export default function PipelinePage() {
   const [dateFilter, setDateFilter] = useState<DateRangeValue>({ preset: 'all' });
   const [draggedLeadId, setDraggedLeadId] = useState<string | null>(null);
   const [dragOverCol, setDragOverCol] = useState<LeadStatus | null>(null);
+  const [movingLeadId, setMovingLeadId] = useState<string | null>(null);
 
   // Pagination for every stage column
   const STAGE_PAGE_SIZE = 4;
@@ -72,6 +87,12 @@ export default function PipelinePage() {
   // Modals
   const [viewingLead, setViewingLead] = useState<Lead | null>(null);
   const [isAddOpen, setIsAddOpen] = useState(false);
+  const [addLeadStage, setAddLeadStage] = useState<LeadStatus>('New');
+
+  const openAddLeadModal = (stage: LeadStatus = 'New') => {
+    setAddLeadStage(stage);
+    setIsAddOpen(true);
+  };
 
   // Filter leads
   const filteredLeads = useMemo(() => {
@@ -126,13 +147,22 @@ export default function PipelinePage() {
   }, [filteredLeads]);
 
   // Drag and Drop handlers
-  const handleDragStart = (e: React.DragEvent, leadId: string) => {
+  const handleDragStart = (e: React.DragEvent<HTMLDivElement>, leadId: string) => {
+    if (movingLeadId === leadId) {
+      e.preventDefault();
+      return;
+    }
     setDraggedLeadId(leadId);
     e.dataTransfer.setData('text/plain', leadId);
     e.dataTransfer.effectAllowed = 'move';
   };
 
-  const handleDragOver = (e: React.DragEvent, colId: LeadStatus) => {
+  const handleDragEnd = () => {
+    setDraggedLeadId(null);
+    setDragOverCol(null);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLDivElement>, colId: LeadStatus) => {
     e.preventDefault();
     e.dataTransfer.dropEffect = 'move';
     if (dragOverCol !== colId) {
@@ -140,22 +170,34 @@ export default function PipelinePage() {
     }
   };
 
-  const handleDragLeave = () => {
+  const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
     setDragOverCol(null);
   };
 
-  const handleDrop = (e: React.DragEvent, targetStatus: LeadStatus) => {
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>, targetStatus: LeadStatus) => {
     e.preventDefault();
     setDragOverCol(null);
     const leadId = e.dataTransfer.getData('text/plain') || draggedLeadId;
-    if (leadId) {
-      const lead = leads.find((l) => l.id === leadId);
-      if (lead && lead.status !== targetStatus) {
-        updateLeadStatus(leadId, targetStatus);
-        success('Stage Updated', `Moved "${lead.name}" to ${targetStatus}`);
-      }
-    }
     setDraggedLeadId(null);
+
+    if (!leadId || movingLeadId === leadId) return;
+
+    const lead = leads.find((l) => l.id === leadId);
+    if (!lead || lead.status === targetStatus) return;
+
+    setMovingLeadId(leadId);
+    try {
+      await updateLeadStatus(leadId, targetStatus);
+      success('Stage Updated', `Moved "${lead.name}" to ${targetStatus} & saved to Firestore.`);
+    } catch (err: any) {
+      toastError(
+        'Stage Update Failed',
+        err?.message || `Could not save stage change for "${lead.name}". Reverted to "${lead.status}".`
+      );
+    } finally {
+      setMovingLeadId(null);
+    }
   };
 
   return (
@@ -221,7 +263,7 @@ export default function PipelinePage() {
 
           <Button
             size="sm"
-            onClick={() => setIsAddOpen(true)}
+            onClick={() => openAddLeadModal('New')}
             className="h-9 px-4 gap-1.5 text-xs shadow-xs bg-[#0C141F] hover:bg-[#16202E] text-[#C59B63] hover:text-[#D4AF77] border border-[#C59B63]/40 rounded-xl whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4 text-[#C59B63]" />
@@ -229,6 +271,27 @@ export default function PipelinePage() {
           </Button>
         </div>
       </div>
+
+      {/* Firestore Sync Error Banner */}
+      {firestoreStatus === 'error' && firestoreError && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl bg-rose-50/80 border border-rose-200 text-xs text-rose-800 shrink-0">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+            <span>
+              <strong>Firestore Sync Notice:</strong> {firestoreError}
+            </span>
+          </div>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => fetchCustomersFromDb('ALL')}
+            className="gap-1.5 text-xs border-rose-300 text-rose-800 hover:bg-rose-100 shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Retry Sync</span>
+          </Button>
+        </div>
+      )}
 
       {/* Kanban Board Horizontal Scroll Container */}
       <div className="flex-1 overflow-x-auto overflow-y-hidden pb-4">
@@ -249,7 +312,7 @@ export default function PipelinePage() {
               <div
                 key={col.id}
                 onDragOver={(e) => handleDragOver(e, col.id)}
-                onDragLeave={handleDragLeave}
+                onDragLeave={(e) => handleDragLeave(e)}
                 onDrop={(e) => handleDrop(e, col.id)}
                 className={`w-72 shrink-0 flex flex-col h-full rounded-2xl border transition-all duration-200 bg-slate-100/70 overflow-hidden ${
                   isTarget
@@ -289,18 +352,28 @@ export default function PipelinePage() {
                 {/* Cards Container */}
                 <div className="flex-1 overflow-y-auto p-2.5 space-y-2.5 scrollbar-thin">
                   {colLeads.length === 0 ? (
-                    <div className="h-32 flex items-center justify-center border-2 border-dashed border-[#EAE4D9] rounded-xl text-[11px] text-stone-400">
-                      No deals in this stage
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openAddLeadModal(col.id)}
+                      className="w-full h-32 flex items-center justify-center gap-1 border-2 border-dashed border-[#EAE4D9] hover:border-[#C59B63] hover:bg-[#FAF5EC]/50 rounded-xl text-[11px] text-stone-400 hover:text-[#8C6228] transition-colors cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>Add Lead</span>
+                    </button>
                   ) : (
                     paginatedColLeads.map((lead) => (
                       <div
                         key={lead.id}
-                        draggable
+                        draggable={movingLeadId !== lead.id}
                         onDragStart={(e) => handleDragStart(e, lead.id)}
+                        onDragEnd={handleDragEnd}
                         onClick={() => setViewingLead(lead)}
                         className={`p-3 rounded-xl bg-white border border-slate-200/80 shadow-xs hover:shadow-md transition-all cursor-grab active:cursor-grabbing select-none group relative ${
                           draggedLeadId === lead.id ? 'opacity-40 scale-95' : ''
+                        } ${
+                          movingLeadId === lead.id
+                            ? 'opacity-75 ring-2 ring-[#C59B63]/60 pointer-events-none'
+                            : ''
                         }`}
                       >
                         {/* Drag Handle & Priority */}
@@ -381,7 +454,11 @@ export default function PipelinePage() {
         onClose={() => setViewingLead(null)}
         lead={viewingLead}
       />
-      <AddLeadModal isOpen={isAddOpen} onClose={() => setIsAddOpen(false)} />
+      <AddLeadModal
+        isOpen={isAddOpen}
+        onClose={() => setIsAddOpen(false)}
+        initialStatus={addLeadStage}
+      />
     </div>
   );
 }

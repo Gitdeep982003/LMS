@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { Modal } from '@/components/ui/modal';
 import { Button } from '@/components/ui/button';
 import { useLmsStore } from '@/store/useLmsStore';
@@ -8,23 +8,37 @@ import { useToast } from '@/components/ui/toast';
 import { PropertyType, LeadSource, LeadStatus, LeadPriority } from '@/types';
 import { ProjectDropdown, DropdownOption } from '@/components/ui/ProjectDropdown';
 import {
+  parseSpreadsheetFile,
+  isSupportedSpreadsheetFile,
+  downloadCustomerExcelTemplate,
+  ParsedSpreadsheetResult,
+} from '@/lib/spreadsheet';
+import {
   UserPlus,
   FileSpreadsheet,
   UploadCloud,
   CheckCircle2,
   Info,
-  FileText,
-  X,
+  Download,
+  AlertTriangle,
+  Loader2,
 } from 'lucide-react';
-import { cn } from '@/lib/utils';
+import { cn, formatINR } from '@/lib/utils';
 
 interface AddLeadModalProps {
   isOpen: boolean;
   onClose: () => void;
+  initialTab?: 'manual' | 'import';
+  initialStatus?: LeadStatus;
 }
 
-export function AddLeadModal({ isOpen, onClose }: AddLeadModalProps) {
-  const { addLead, properties, agents } = useLmsStore();
+export function AddLeadModal({
+  isOpen,
+  onClose,
+  initialTab = 'manual',
+  initialStatus = 'New',
+}: AddLeadModalProps) {
+  const { addLead, importLeads, properties, agents } = useLmsStore();
   const { success, error } = useToast();
 
   const [formData, setFormData] = useState({
@@ -36,7 +50,7 @@ export function AddLeadModal({ isOpen, onClose }: AddLeadModalProps) {
     budget: '5000000',
     propertyType: 'Apartment' as PropertyType,
     leadSource: 'Website' as LeadSource,
-    status: 'New' as LeadStatus,
+    status: initialStatus,
     priority: 'Medium' as LeadPriority,
     assignedAgentId: '',
     followUpDate: '',
@@ -44,57 +58,133 @@ export function AddLeadModal({ isOpen, onClose }: AddLeadModalProps) {
   });
 
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [activeTab, setActiveTab] = useState<'manual' | 'import'>('manual');
+  const [activeTab, setActiveTab] = useState<'manual' | 'import'>(initialTab);
   const [dragActive, setDragActive] = useState(false);
   const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+  const [parsedSheet, setParsedSheet] = useState<ParsedSpreadsheetResult | null>(null);
+  const [isParsingSheet, setIsParsingSheet] = useState(false);
+  const [isImportingSheet, setIsImportingSheet] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const handleDrag = (e: React.DragEvent) => {
+  useEffect(() => {
+    if (isOpen) {
+      setActiveTab(initialTab);
+      setFormData((prev) => ({ ...prev, status: initialStatus }));
+    } else {
+      setUploadedFile(null);
+      setParsedSheet(null);
+      setDragActive(false);
+      setIsParsingSheet(false);
+      setIsImportingSheet(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
+    }
+  }, [isOpen, initialTab, initialStatus]);
+
+  const resetUploadedFile = () => {
+    setUploadedFile(null);
+    setParsedSheet(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const processSelectedFile = async (file: File) => {
+    if (!isSupportedSpreadsheetFile(file.name)) {
+      error(
+        'Unsupported File Type',
+        `"${file.name}" is not supported. Please upload a .csv, .xlsx, or .xls spreadsheet.`
+      );
+      return;
+    }
+
+    setUploadedFile(file);
+    setParsedSheet(null);
+    setIsParsingSheet(true);
+
+    try {
+      const result = await parseSpreadsheetFile(file);
+      setParsedSheet(result);
+      if (result.leads.length === 0) {
+        error(
+          'No Valid Rows Found',
+          result.warnings[0] ||
+            'Could not find customer rows containing a Name or Mobile Number.'
+        );
+      } else {
+        success(
+          'Spreadsheet Parsed',
+          `Found ${result.leads.length} customer record${result.leads.length === 1 ? '' : 's'} ready to preview.`
+        );
+      }
+    } catch (err: any) {
+      resetUploadedFile();
+      error(
+        'Failed to Read Spreadsheet',
+        err?.message || 'Unable to parse file. Please check that it is a valid CSV or Excel workbook.'
+      );
+    } finally {
+      setIsParsingSheet(false);
+    }
+  };
+
+  const handleDrag = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
     if (e.type === 'dragenter' || e.type === 'dragover') {
       setDragActive(true);
     } else if (e.type === 'dragleave') {
+      if (e.currentTarget.contains(e.relatedTarget as Node)) return;
       setDragActive(false);
     }
   };
 
-  const handleDrop = (e: React.DragEvent) => {
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
     setDragActive(false);
     if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      const file = e.dataTransfer.files[0];
-      setUploadedFile(file);
-      success('File Selected', `"${file.name}" staged for import.`);
+      await processSelectedFile(e.dataTransfer.files[0]);
     }
   };
 
-  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
-      const file = e.target.files[0];
-      setUploadedFile(file);
-      success('File Selected', `"${file.name}" staged for import.`);
+      await processSelectedFile(e.target.files[0]);
     }
   };
 
-  const handleProcessSheet = () => {
-    if (!uploadedFile) {
-      error('No File Selected', 'Please drop or choose a spreadsheet file first.');
+  const handleProcessSheet = async () => {
+    if (!uploadedFile || !parsedSheet || parsedSheet.leads.length === 0) {
+      error('No Valid Rows', 'Please upload a .csv, .xlsx, or .xls file with valid customer rows first.');
       return;
     }
-    success(
-      'Spreadsheet Staged',
-      `"${uploadedFile.name}" received. Column mapping and schema validation will be connected once discussed with client.`
-    );
-    onClose();
+
+    setIsImportingSheet(true);
+    try {
+      const insertedCount = await importLeads(parsedSheet.leads);
+      success(
+        'Customers Imported',
+        `Saved ${insertedCount} customer record${insertedCount === 1 ? '' : 's'} to Firestore.`
+      );
+      resetUploadedFile();
+      onClose();
+    } catch (err: any) {
+      error(
+        'Firestore Import Failed',
+        err?.message || 'Could not save imported customers to Firestore. Please retry.'
+      );
+    } finally {
+      setIsImportingSheet(false);
+    }
   };
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
     setFormData((prev) => ({ ...prev, [e.target.name]: e.target.value }));
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.name.trim()) {
       error('Validation Error', 'Customer name is required');
@@ -111,7 +201,7 @@ export function AddLeadModal({ isOpen, onClose }: AddLeadModalProps) {
       const selectedProp = properties.find((p) => p.id === formData.interestedPropertyId);
       const selectedAgent = agents.find((a) => a.id === formData.assignedAgentId);
 
-      addLead({
+      await addLead({
         name: formData.name.trim(),
         mobile: formData.mobile.trim(),
         email: formData.email.trim() || `${formData.name.toLowerCase().replace(/\s+/g, '')}@gmail.com`,
@@ -129,7 +219,7 @@ export function AddLeadModal({ isOpen, onClose }: AddLeadModalProps) {
         remarks: formData.remarks.trim(),
       });
 
-      success('Lead Created', `Lead for ${formData.name} was added successfully.`);
+      success('Lead Created', `Lead for ${formData.name.trim()} was saved to Firestore.`);
       onClose();
       // Reset form
       setFormData({
@@ -141,14 +231,14 @@ export function AddLeadModal({ isOpen, onClose }: AddLeadModalProps) {
         budget: '5000000',
         propertyType: 'Apartment',
         leadSource: 'Website',
-        status: 'New',
+        status: initialStatus,
         priority: 'Medium',
         assignedAgentId: '',
         followUpDate: '',
         remarks: '',
       });
-    } catch (err) {
-      error('Error', 'Failed to create lead');
+    } catch (err: any) {
+      error('Save Failed', err?.message || 'Failed to save customer to Firestore. Please retry.');
     } finally {
       setIsSubmitting(false);
     }
@@ -422,10 +512,27 @@ export function AddLeadModal({ isOpen, onClose }: AddLeadModalProps) {
           <input
             ref={fileInputRef}
             type="file"
-            accept=".csv, .xlsx, .xls"
+            accept=".csv,.xlsx,.xls,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
             onChange={handleFileSelect}
             className="hidden"
           />
+
+          {/* Template & Format Toolbar */}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#FAF8F5] border border-[#EAE4D9]">
+            <div className="text-[11.5px] text-stone-600">
+              Supports <span className="font-semibold text-[#0C141F]">.xlsx, .xls, .csv</span> with Indian budgets like{' '}
+              <span className="font-semibold text-[#8C6228]">1.85 Cr</span> or{' '}
+              <span className="font-semibold text-[#8C6228]">75 L</span>.
+            </div>
+            <button
+              type="button"
+              onClick={downloadCustomerExcelTemplate}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-[#FAF5EC] text-[#8C6228] border border-[#E5D0A6] text-xs font-semibold shadow-2xs transition-colors shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-[#C59B63]" />
+              <span>Download Template (.xlsx)</span>
+            </button>
+          </div>
 
           {/* Drag & Drop Zone */}
           <div
@@ -433,42 +540,75 @@ export function AddLeadModal({ isOpen, onClose }: AddLeadModalProps) {
             onDragLeave={handleDrag}
             onDragOver={handleDrag}
             onDrop={handleDrop}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => !isImportingSheet && fileInputRef.current?.click()}
             className={cn(
-              'border-2 border-dashed rounded-2xl p-8 text-center transition-all cursor-pointer flex flex-col items-center justify-center gap-3',
+              'border-2 border-dashed rounded-2xl p-6 text-center transition-all cursor-pointer flex flex-col items-center justify-center gap-2.5',
               dragActive
                 ? 'border-[#C59B63] bg-[#FAF5EC]'
-                : uploadedFile
+                : uploadedFile && parsedSheet && parsedSheet.leads.length > 0
                 ? 'border-emerald-500/60 bg-emerald-50/30'
+                : uploadedFile && parsedSheet && parsedSheet.leads.length === 0
+                ? 'border-rose-300 bg-rose-50/30'
                 : 'border-[#E5D0A6] hover:border-[#C59B63] bg-[#FAF8F5] hover:bg-[#FAF5EC]/70'
             )}
           >
-            {uploadedFile ? (
+            {isParsingSheet ? (
+              <div className="flex flex-col items-center gap-2 py-3">
+                <Loader2 className="w-7 h-7 animate-spin text-[#C59B63]" />
+                <p className="text-xs font-medium text-[#0C141F]">
+                  Reading &quot;{uploadedFile?.name}&quot;...
+                </p>
+              </div>
+            ) : uploadedFile && parsedSheet ? (
               <div className="flex flex-col items-center gap-2 animate-in fade-in">
-                <div className="w-12 h-12 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center shadow-xs">
-                  <CheckCircle2 className="w-6 h-6" />
+                <div
+                  className={cn(
+                    'w-11 h-11 rounded-full flex items-center justify-center shadow-xs',
+                    parsedSheet.leads.length > 0
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : 'bg-rose-100 text-rose-700'
+                  )}
+                >
+                  {parsedSheet.leads.length > 0 ? (
+                    <CheckCircle2 className="w-6 h-6" />
+                  ) : (
+                    <AlertTriangle className="w-6 h-6" />
+                  )}
                 </div>
                 <div>
-                  <h4 className="font-poppins font-bold text-sm text-[#0C141F]">{uploadedFile.name}</h4>
-                  <p className="text-xs text-stone-500 mt-0.5">
-                    {(uploadedFile.size / 1024).toFixed(1)} KB • Ready for client schema processing
+                  <h4 className="font-poppins font-bold text-sm text-[#0C141F]">
+                    {uploadedFile.name}
+                  </h4>
+                  <p className="text-xs text-stone-600 mt-0.5">
+                    {(uploadedFile.size / 1024).toFixed(1)} KB •{' '}
+                    <span className="font-semibold text-emerald-700">
+                      {parsedSheet.leads.length} valid customer{parsedSheet.leads.length === 1 ? '' : 's'}
+                    </span>
+                    {parsedSheet.skippedRows > 0 && (
+                      <span className="text-amber-700">
+                        {' '}
+                        • {parsedSheet.skippedRows} skipped
+                      </span>
+                    )}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setUploadedFile(null);
-                  }}
-                  className="mt-2 text-xs text-rose-600 hover:text-rose-800 font-semibold underline cursor-pointer"
-                >
-                  Remove & Choose Another File
-                </button>
+                {!isImportingSheet && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      resetUploadedFile();
+                    }}
+                    className="mt-1 text-xs text-rose-600 hover:text-rose-800 font-semibold underline cursor-pointer"
+                  >
+                    Remove & Choose Another File
+                  </button>
+                )}
               </div>
             ) : (
               <>
-                <div className="w-14 h-14 rounded-2xl bg-white border border-[#E5D0A6] text-[#C59B63] flex items-center justify-center shadow-xs">
-                  <UploadCloud className="w-7 h-7" />
+                <div className="w-12 h-12 rounded-2xl bg-white border border-[#E5D0A6] text-[#C59B63] flex items-center justify-center shadow-xs">
+                  <UploadCloud className="w-6 h-6" />
                 </div>
                 <div>
                   <h4 className="font-poppins font-bold text-sm text-[#0C141F]">
@@ -478,14 +618,14 @@ export function AddLeadModal({ isOpen, onClose }: AddLeadModalProps) {
                     Supports Microsoft Excel (<span className="font-semibold text-[#8C6228]">.xlsx, .xls</span>) and Comma-Separated (<span className="font-semibold text-[#8C6228]">.csv</span>)
                   </p>
                 </div>
-                <div className="flex items-center gap-2 mt-1">
-                  <span className="px-2.5 py-1 rounded-md bg-white border border-[#EAE4D9] text-[10px] font-bold text-stone-700">.CSV</span>
-                  <span className="px-2.5 py-1 rounded-md bg-white border border-[#EAE4D9] text-[10px] font-bold text-emerald-800">.XLSX</span>
-                  <span className="px-2.5 py-1 rounded-md bg-white border border-[#EAE4D9] text-[10px] font-bold text-emerald-800">.XLS</span>
+                <div className="flex items-center gap-2 mt-0.5">
+                  <span className="px-2.5 py-0.5 rounded-md bg-white border border-[#EAE4D9] text-[10px] font-bold text-stone-700">.CSV</span>
+                  <span className="px-2.5 py-0.5 rounded-md bg-white border border-[#EAE4D9] text-[10px] font-bold text-emerald-800">.XLSX</span>
+                  <span className="px-2.5 py-0.5 rounded-md bg-white border border-[#EAE4D9] text-[10px] font-bold text-emerald-800">.XLS</span>
                 </div>
                 <button
                   type="button"
-                  className="mt-2 px-5 py-2 rounded-xl bg-[#0C141F] hover:bg-[#16202E] text-[#C59B63] hover:text-[#D4AF77] border border-[#C59B63]/40 text-xs font-semibold shadow-xs transition-all cursor-pointer"
+                  className="mt-1 px-4 py-1.5 rounded-xl bg-[#0C141F] hover:bg-[#16202E] text-[#C59B63] hover:text-[#D4AF77] border border-[#C59B63]/40 text-xs font-semibold shadow-xs transition-all cursor-pointer"
                 >
                   Browse Files
                 </button>
@@ -493,29 +633,111 @@ export function AddLeadModal({ isOpen, onClose }: AddLeadModalProps) {
             )}
           </div>
 
-          {/* Client Schema Notice Card */}
-          <div className="p-3.5 bg-[#FAF5EC]/80 border border-[#E5D0A6] rounded-xl text-xs flex items-start gap-2.5">
-            <Info className="w-4 h-4 text-[#C59B63] shrink-0 mt-0.5" />
-            <div className="text-stone-700 leading-relaxed text-[11.5px]">
-              <strong className="text-[#0C141F]">Spreadsheet Template & Data Schema:</strong>
-              <p className="mt-0.5">
-                The drag-and-drop design matches the Kalaivani luxury theme. The final data format, column validation, and functional mapping rules will be connected once discussed and confirmed with the client.
-              </p>
+          {/* Live Parsed Rows Preview */}
+          {parsedSheet && parsedSheet.leads.length > 0 && (
+            <div className="rounded-xl border border-[#EAE4D9] overflow-hidden bg-white">
+              <div className="px-3.5 py-2 bg-[#FAF5EC] border-b border-[#EAE4D9] flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-[#0C141F] flex items-center gap-1.5">
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-[#C59B63]" />
+                  Preview ({Math.min(5, parsedSheet.leads.length)} of {parsedSheet.leads.length} ready to import)
+                </span>
+                <span className="text-stone-500">Target DB: Firestore &quot;customers&quot;</span>
+              </div>
+              <div className="overflow-x-auto max-h-44">
+                <table className="w-full text-left text-[11.5px]">
+                  <thead className="bg-[#FAF8F5] text-stone-500 border-b border-[#EAE4D9]">
+                    <tr>
+                      <th className="px-3 py-1.5 font-semibold">Name</th>
+                      <th className="px-3 py-1.5 font-semibold">Mobile</th>
+                      <th className="px-3 py-1.5 font-semibold">Location / Project</th>
+                      <th className="px-3 py-1.5 font-semibold">Budget</th>
+                      <th className="px-3 py-1.5 font-semibold">Stage</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100">
+                    {parsedSheet.leads.slice(0, 5).map((row, idx) => (
+                      <tr key={idx} className="hover:bg-[#FAF8F5]/70">
+                        <td className="px-3 py-1.5 font-medium text-[#0C141F] truncate max-w-[130px]">
+                          {row.name}
+                        </td>
+                        <td className="px-3 py-1.5 text-stone-600 whitespace-nowrap">
+                          {row.mobile}
+                        </td>
+                        <td className="px-3 py-1.5 text-stone-600 truncate max-w-[140px]">
+                          {row.interestedPropertyName || row.preferredLocation || 'General'}
+                        </td>
+                        <td className="px-3 py-1.5 font-medium text-[#8C6228] whitespace-nowrap">
+                          {formatINR(row.budget || 5000000)}
+                        </td>
+                        <td className="px-3 py-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-[#FAF5EC] text-[#8C6228] border border-[#E5D0A6]/70 text-[10px] font-semibold">
+                            {row.status || 'New'}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
-          </div>
+          )}
+
+          {/* Row Warnings or Column Guide */}
+          {parsedSheet && parsedSheet.warnings.length > 0 ? (
+            <div
+              className={cn(
+                'p-3 rounded-xl border text-xs flex items-start gap-2.5',
+                parsedSheet.leads.length === 0
+                  ? 'bg-rose-50 border-rose-200 text-rose-800'
+                  : 'bg-[#FAF5EC]/80 border-[#E5D0A6] text-stone-700'
+              )}
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+              <div className="space-y-0.5 text-[11px] leading-relaxed">
+                <strong className="block">
+                  {parsedSheet.leads.length === 0 ? 'Import Validation Issues:' : 'Row Import Notes:'}
+                </strong>
+                {parsedSheet.warnings.slice(0, 3).map((w, i) => (
+                  <p key={i}>{w}</p>
+                ))}
+                {parsedSheet.warnings.length > 3 && (
+                  <p className="text-stone-500">
+                    ...and {parsedSheet.warnings.length - 3} more row notice(s).
+                  </p>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="p-3 bg-[#FAF5EC]/80 border border-[#E5D0A6] rounded-xl text-xs flex items-start gap-2.5">
+              <Info className="w-4 h-4 text-[#C59B63] shrink-0 mt-0.5" />
+              <div className="text-stone-700 leading-relaxed text-[11px]">
+                <strong className="text-[#0C141F]">Recognized Column Headers:</strong> Name / Customer Name, Mobile / Phone, Email, Location / City, Project, Budget, Property Type, Source, Status, Priority, Notes.
+              </div>
+            </div>
+          )}
 
           {/* Action Buttons */}
           <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={onClose}
+              disabled={isImportingSheet || isParsingSheet}
+            >
               Cancel
             </Button>
             <Button
               type="button"
-              disabled={!uploadedFile}
+              isLoading={isImportingSheet}
+              disabled={!uploadedFile || isParsingSheet || !parsedSheet || parsedSheet.leads.length === 0}
               onClick={handleProcessSheet}
               className="bg-[#0C141F] hover:bg-[#16202E] text-[#C59B63] hover:text-[#D4AF77] border border-[#C59B63]/40"
             >
-              Upload & Process Sheet
+              {isImportingSheet
+                ? 'Saving to Firestore...'
+                : parsedSheet && parsedSheet.leads.length > 0
+                ? `Import ${parsedSheet.leads.length} Customer${parsedSheet.leads.length === 1 ? '' : 's'}`
+                : 'Import Customers'}
             </Button>
           </div>
         </div>
