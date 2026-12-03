@@ -53,8 +53,8 @@ export interface Lead {
   leadSource: LeadSource;
   status: LeadStatus;
   lostReason?: string | null; // Mandatory context when status === 'Lost'
-  assignedAgentId?: string;
-  assignedAgentName?: string;
+  assignedAgentId?: string | null;
+  assignedAgentName?: string | null;
   assignedAt?: string | null;
   followUpDate?: string; // YYYY-MM-DD
   remarks: string;
@@ -115,6 +115,8 @@ export interface SalesAgent {
   status: 'Active' | 'On Leave' | 'Inactive';
   maxLeadCapacity: number;
   department: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export type FollowUpType = 'Call' | 'Meeting' | 'Site Visit' | 'WhatsApp' | 'Email';
@@ -122,6 +124,7 @@ export type FollowUpStatus = 'Pending' | 'Completed' | 'Overdue' | 'Cancelled';
 
 export interface FollowUp {
   id: string; // e.g. "FLP-501"
+  monthKey?: string; // Partition key "YYYY-MM" derived from scheduledDate
   leadId: string;
   leadName: string;
   propertyName?: string;
@@ -132,9 +135,11 @@ export interface FollowUp {
   type: FollowUpType;
   status: FollowUpStatus;
   notes: string;
-  feedback?: string;
-  nextFollowUpDate?: string;
+  feedback?: string | null;
+  nextFollowUpDate?: string | null;
+  completedAt?: string | null;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export type SiteVisitStatus = 'Scheduled' | 'Completed' | 'Cancelled' | 'Rescheduled' | 'No Show';
@@ -161,6 +166,7 @@ export type BookingStatus = 'Confirmed' | 'Under Review' | 'Cancelled';
 
 export interface Booking {
   id: string; // e.g. "BKG-901"
+  monthKey?: string; // Partition key "YYYY-MM" derived from bookingDate
   leadId: string;
   customerName: string;
   customerPhone: string;
@@ -176,7 +182,9 @@ export interface Booking {
   status: BookingStatus;
   agreementNumber: string;
   paymentMethod: 'Bank Transfer' | 'Cheque' | 'UPI' | 'Demand Draft';
-  notes?: string;
+  notes?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface Customer {

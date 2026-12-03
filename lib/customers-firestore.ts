@@ -99,7 +99,7 @@ function buildEmptyStageCounts(): Record<LeadStatus, number> {
   };
 }
 
-function mapDocToCustomer(docId: string, data: DocumentData): Lead {
+export function mapDocToCustomer(docId: string, data: DocumentData): Lead {
   const createdAt = typeof data.createdAt === 'string' ? data.createdAt : new Date().toISOString();
   const status = normalizeStatus(data.status);
   return {
@@ -383,12 +383,26 @@ export async function updateCustomerInFirestore(
       userName: actorName,
     });
   }
-  if (updates.assignedAgentId !== undefined && updates.assignedAgentId !== prev.assignedAgentId) {
+  const hasAgentUpdate = updates.assignedAgentId !== undefined;
+  const nextAgentId = hasAgentUpdate
+    ? updates.assignedAgentId
+      ? String(updates.assignedAgentId).trim()
+      : undefined
+    : prev.assignedAgentId;
+  const isUnassigning = hasAgentUpdate && !nextAgentId;
+  const nextAgentName = isUnassigning
+    ? undefined
+    : hasAgentUpdate
+    ? updates.assignedAgentName || prev.assignedAgentName
+    : prev.assignedAgentName;
+  const agentChanged = hasAgentUpdate && (nextAgentId || '') !== (prev.assignedAgentId || '');
+
+  if (agentChanged) {
     newActivities.push({
       id: `act-${Date.now() + 1}`,
       type: 'assigned',
-      description: updates.assignedAgentId
-        ? `Assigned to ${updates.assignedAgentName || 'Sales Executive'}`
+      description: nextAgentId
+        ? `Assigned to ${nextAgentName || 'Sales Executive'}`
         : 'Lead unassigned',
       timestamp: now,
       userName: actorName,
@@ -399,11 +413,14 @@ export async function updateCustomerInFirestore(
     ...prev,
     ...updates,
     status: nextStatus,
+    assignedAgentId: nextAgentId,
+    assignedAgentName: nextAgentName,
     lostReason: nextStatus === 'Lost' ? (updates.lostReason ?? prev.lostReason ?? null) : null,
-    assignedAt:
-      updates.assignedAgentId && updates.assignedAgentId !== prev.assignedAgentId
-        ? now
-        : prev.assignedAt ?? null,
+    assignedAt: isUnassigning
+      ? null
+      : nextAgentId && nextAgentId !== prev.assignedAgentId
+      ? now
+      : prev.assignedAt ?? null,
     updatedAt: now,
     activities: [...newActivities, ...prev.activities],
   };
@@ -494,48 +511,55 @@ export async function bulkAssignCustomersInFirestore(
   agentName: string,
   actorName: string
 ): Promise<Lead[]> {
+  if (leadIds.length === 0) return [];
+
   const db = getFirestoreDb();
   const now = new Date().toISOString();
   const affectedMonths = new Set<string>();
   const updatedCustomers: Lead[] = [];
 
-  const snapshots = await Promise.all(
-    leadIds.map((id) => getDoc(doc(db, CUSTOMERS_COLLECTION, id)))
-  );
-
-  const batch = writeBatch(db);
-  snapshots.forEach((snap, idx) => {
-    if (!snap.exists()) return;
-    const prev = mapDocToCustomer(snap.id, snap.data());
-    const monthKey = prev.monthKey || deriveMonthKey(prev.createdAt);
-    affectedMonths.add(monthKey);
-
-    const activity: LeadActivity = {
-      id: `act-${Date.now()}-${idx}`,
-      type: 'assigned',
-      description: `Assigned to ${agentName}`,
-      timestamp: now,
-      userName: actorName,
-    };
-
-    const updated: Lead = {
-      ...prev,
-      assignedAgentId: agentId,
-      assignedAgentName: agentName,
-      assignedAt: now,
-      updatedAt: now,
-      activities: [activity, ...prev.activities],
-    };
-
-    batch.set(doc(db, CUSTOMERS_COLLECTION, prev.id), sanitizeForFirestore(updated));
-    batch.set(
-      doc(db, CUSTOMERS_COLLECTION, prev.id, 'activities', activity.id),
-      sanitizeForFirestore(activity)
+  const CHUNK_SIZE = 200; // 200 leads * 2 writes each = 400 ops (< 500 Firestore batch limit)
+  for (let i = 0; i < leadIds.length; i += CHUNK_SIZE) {
+    const chunkIds = leadIds.slice(i, i + CHUNK_SIZE);
+    const snapshots = await Promise.all(
+      chunkIds.map((id) => getDoc(doc(db, CUSTOMERS_COLLECTION, id)))
     );
-    updatedCustomers.push(updated);
-  });
 
-  await batch.commit();
+    const batch = writeBatch(db);
+    snapshots.forEach((snap, idx) => {
+      if (!snap.exists()) return;
+      const prev = mapDocToCustomer(snap.id, snap.data());
+      const monthKey = prev.monthKey || deriveMonthKey(prev.createdAt);
+      affectedMonths.add(monthKey);
+
+      const activity: LeadActivity = {
+        id: `act-${Date.now()}-${i + idx}`,
+        type: 'assigned',
+        description: `Assigned to ${agentName}`,
+        timestamp: now,
+        userName: actorName,
+      };
+
+      const updated: Lead = {
+        ...prev,
+        assignedAgentId: agentId,
+        assignedAgentName: agentName,
+        assignedAt: now,
+        updatedAt: now,
+        activities: [activity, ...prev.activities],
+      };
+
+      batch.set(doc(db, CUSTOMERS_COLLECTION, prev.id), sanitizeForFirestore(updated));
+      batch.set(
+        doc(db, CUSTOMERS_COLLECTION, prev.id, 'activities', activity.id),
+        sanitizeForFirestore(activity)
+      );
+      updatedCustomers.push(updated);
+    });
+
+    await batch.commit();
+  }
+
   await Promise.all(Array.from(affectedMonths).map((mk) => rebuildMonthlyStats(db, mk)));
 
   return updatedCustomers;

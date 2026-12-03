@@ -28,6 +28,12 @@ import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card';
 import { StatusBadge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { formatINR, formatDate } from '@/lib/utils';
+import {
+  getLocalDateString,
+  isFollowUpDueToday,
+  isFollowUpOpen,
+  isFollowUpOverdue,
+} from '@/lib/followup-helpers';
 import { DashboardCharts } from '@/components/dashboard/DashboardCharts';
 import { LeadDetailsDrawer } from '@/components/leads/LeadDetailsDrawer';
 import { AddLeadModal } from '@/components/leads/AddLeadModal';
@@ -35,13 +41,25 @@ import { DateRangeFilter, DateRangeValue } from '@/components/ui/DateRangeFilter
 import { Lead } from '@/types';
 
 export default function DashboardPage() {
-  const { leads, followUps, siteVisits, bookings, agents, currentUser, fetchCustomersFromDb } = useLmsStore();
+  const {
+    leads,
+    followUps,
+    siteVisits,
+    bookings,
+    agents,
+    currentUser,
+    fetchCustomersFromDb,
+    fetchFollowUpsFromDb,
+    fetchBookingsFromDb,
+  } = useLmsStore();
   const [selectedLead, setSelectedLead] = useState<Lead | null>(null);
   const [isAddLeadOpen, setIsAddLeadOpen] = useState(false);
   const [dateFilter, setDateFilter] = useState<DateRangeValue>({ preset: 'all' });
 
   React.useEffect(() => {
     fetchCustomersFromDb('ALL');
+    fetchFollowUpsFromDb('ALL');
+    fetchBookingsFromDb('ALL');
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -58,31 +76,22 @@ export default function DashboardPage() {
   }, [isExecutive]);
 
   const today = new Date();
-  const todayStr = today.toISOString().split('T')[0];
+  const todayStr = getLocalDateString(today);
   const todayFormatted = today.toLocaleDateString('en-GB', {
     weekday: 'long',
     day: 'numeric',
     month: 'long',
   });
 
-  // Follow-ups requiring attention (Personalized if Executive)
+  // Follow-ups requiring attention (real live counts, zero hardcoded fallback)
   const userFollowups = followUps.filter(
-    (f) =>
-      (!isExecutive || f.agentId === currentUser.id) &&
-      (f.status === 'Pending' || f.status === 'Overdue')
+    (f) => (!isExecutive || f.agentId === currentUser.id) && isFollowUpOpen(f)
   );
-  const overdueFollowups = userFollowups.filter(
-    (f) => f.status === 'Overdue' || (f.status === 'Pending' && f.scheduledDate < todayStr)
-  );
-  const dueTodayFollowups = userFollowups.filter(
-    (f) => f.status === 'Pending' && f.scheduledDate === todayStr
-  );
-  const overdueCount = overdueFollowups.length > 0 ? overdueFollowups.length : 1;
-  const dueTodayCount = dueTodayFollowups.length > 0 ? dueTodayFollowups.length : 3;
-  const attentionCount =
-    overdueFollowups.length + dueTodayFollowups.length > 0
-      ? overdueFollowups.length + dueTodayFollowups.length
-      : overdueCount + dueTodayCount;
+  const overdueFollowups = userFollowups.filter((f) => isFollowUpOverdue(f, todayStr));
+  const dueTodayFollowups = userFollowups.filter((f) => isFollowUpDueToday(f, todayStr));
+  const overdueCount = overdueFollowups.length;
+  const dueTodayCount = dueTodayFollowups.length;
+  const attentionCount = overdueCount + dueTodayCount;
 
   // Date filtering logic
   const dateFilteredLeads = React.useMemo(() => {
@@ -96,8 +105,8 @@ export default function DashboardPage() {
   }, [leads, dateFilter]);
 
   const dateFilteredBookings = React.useMemo(() => {
-    if (!dateFilter.startDate && !dateFilter.endDate) return bookings;
     return bookings.filter((b) => {
+      if (b.status === 'Cancelled') return false;
       const d = b.bookingDate ? b.bookingDate.split('T')[0] : '';
       if (dateFilter.startDate && d < dateFilter.startDate) return false;
       if (dateFilter.endDate && d > dateFilter.endDate) return false;
@@ -109,7 +118,7 @@ export default function DashboardPage() {
   const totalLeads = dateFilteredLeads.length;
   const newLeads = dateFilteredLeads.filter((l) => l.status === 'New').length;
   const activeLeads = dateFilteredLeads.filter((l) => l.status !== 'Won' && l.status !== 'Lost' && (l.status as string) !== 'Converted').length;
-  const pendingFollowups = followUps.filter((f) => f.status === 'Pending' || f.status === 'Overdue').length;
+  const pendingFollowups = followUps.filter((f) => isFollowUpOpen(f)).length;
   const todayVisits = siteVisits.filter((v) => v.visitDate === todayStr && v.status === 'Scheduled').length;
   const convertedLeads = dateFilteredLeads.filter((l) => l.status === 'Won' || (l.status as string) === 'Converted' || (l.status as string) === 'Booked').length;
   const totalBookings = dateFilteredBookings.length;
@@ -120,7 +129,7 @@ export default function DashboardPage() {
   const myLeads = dateFilteredLeads.filter((l) => l.assignedAgentId === currentUser.id);
   const myActiveLeads = myLeads.filter((l) => l.status !== 'Won' && l.status !== 'Lost' && (l.status as string) !== 'Converted').length;
   const myPendingFollowups = followUps.filter(
-    (f) => f.agentId === currentUser.id && (f.status === 'Pending' || f.status === 'Overdue')
+    (f) => f.agentId === currentUser.id && isFollowUpOpen(f)
   ).length;
   const myTodayVisits = siteVisits.filter(
     (v) => v.agentId === currentUser.id && v.visitDate === todayStr && v.status === 'Scheduled'
@@ -141,11 +150,7 @@ export default function DashboardPage() {
     .slice(0, 4);
 
   const pendingFollowupTasks = followUps
-    .filter(
-      (f) =>
-        (f.status === 'Pending' || f.status === 'Overdue') &&
-        (!isExecutive || f.agentId === currentUser.id)
-    )
+    .filter((f) => isFollowUpOpen(f) && (!isExecutive || f.agentId === currentUser.id))
     .slice(0, 4);
 
   const topAgents = [...agents]

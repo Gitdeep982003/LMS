@@ -88,8 +88,8 @@ export function EditLeadModal({ isOpen, onClose, lead }: EditLeadModalProps) {
         status: formData.status,
         lostReason: formData.status === 'Lost' ? (formData.lostReason.trim() || null) : null,
         priority: formData.priority,
-        assignedAgentId: selectedAgent?.id,
-        assignedAgentName: selectedAgent?.name,
+        assignedAgentId: selectedAgent?.id || null,
+        assignedAgentName: selectedAgent?.name || null,
         followUpDate: formData.followUpDate || undefined,
         remarks: formData.remarks.trim(),
       });

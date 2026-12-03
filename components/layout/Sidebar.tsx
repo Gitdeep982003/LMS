@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { useLmsStore } from '@/store/useLmsStore';
 import { cn } from '@/lib/utils';
+import { isFollowUpOpen } from '@/lib/followup-helpers';
 
 interface SidebarProps {
   mobileOpen?: boolean;
@@ -45,9 +46,7 @@ export function Sidebar({
 
   // Dynamic counts for sidebar badges tailored to role (pure counts without long keywords)
   const pendingFollowupsCount = followUps.filter(
-    (f) =>
-      (f.status === 'Pending' || f.status === 'Overdue') &&
-      (!isExecutive || f.agentId === currentUser.id)
+    (f) => isFollowUpOpen(f) && (!isExecutive || f.agentId === currentUser.id)
   ).length;
 
   const scheduledVisitsCount = siteVisits.filter(
@@ -72,6 +71,8 @@ export function Sidebar({
     }
   }, [isActivitiesActive]);
 
+  const activeBookingsCount = bookings.filter((b) => b.status !== 'Cancelled').length;
+
   const activitySubItems = [
     {
       name: 'Follow-ups',
@@ -89,14 +90,14 @@ export function Sidebar({
       name: 'Bookings',
       href: '/bookings',
       icon: CheckCircle,
-      badge: bookings.length > 0 ? String(bookings.length) : undefined,
+      badge: activeBookingsCount > 0 ? String(activeBookingsCount) : undefined,
     },
   ];
 
   const totalActivitiesCount =
     (pendingFollowupsCount > 0 ? pendingFollowupsCount : 0) +
     (scheduledVisitsCount > 0 ? scheduledVisitsCount : 0) +
-    (bookings.length > 0 ? bookings.length : 0);
+    (activeBookingsCount > 0 ? activeBookingsCount : 0);
 
   // Clean navigation items with concise count badges (no "New" or "Allocate" words)
   const mainNavigation = [

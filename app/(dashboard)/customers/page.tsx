@@ -38,10 +38,17 @@ interface ConsolidatedCustomer {
 }
 
 export default function CustomersPage() {
-  const { leads, bookings, followUps, siteVisits } = useLmsStore();
+  const { leads, bookings, followUps, siteVisits, fetchCustomersFromDb, fetchFollowUpsFromDb, fetchBookingsFromDb } = useLmsStore();
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [selectedCustomer, setSelectedCustomer] = useState<ConsolidatedCustomer | null>(null);
+
+  React.useEffect(() => {
+    if (leads.length === 0) fetchCustomersFromDb('ALL');
+    if (followUps.length === 0) fetchFollowUpsFromDb('ALL');
+    if (bookings.length === 0) fetchBookingsFromDb('ALL');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Consolidate customers by phone or name
   const customers = useMemo(() => {
@@ -70,8 +77,9 @@ export default function CustomersPage() {
       }
     });
 
-    // Check bookings
+    // Check active (non-cancelled) bookings
     bookings.forEach((b) => {
+      if (b.status === 'Cancelled') return;
       const key = b.customerPhone.trim() || b.customerName.toLowerCase();
       if (map.has(key)) {
         const cust = map.get(key)!;
@@ -103,7 +111,12 @@ export default function CustomersPage() {
   // Customer history lookups
   const customerFollowUps = useMemo(() => {
     if (!selectedCustomer) return [];
-    return followUps.filter((f) => f.leadName.toLowerCase() === selectedCustomer.name.toLowerCase());
+    const leadIdSet = new Set(selectedCustomer.leads.map((cl) => cl.id));
+    return followUps.filter(
+      (f) =>
+        (f.leadId && leadIdSet.has(f.leadId)) ||
+        f.leadName.toLowerCase() === selectedCustomer.name.toLowerCase()
+    );
   }, [followUps, selectedCustomer]);
 
   const customerVisits = useMemo(() => {

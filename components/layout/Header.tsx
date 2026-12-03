@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useLmsStore } from '@/store/useLmsStore';
 import { useToast } from '@/components/ui/toast';
+import { getLocalDateString, isFollowUpOpen } from '@/lib/followup-helpers';
 
 export function Header({ onMenuClick }: { onMenuClick: () => void }) {
   const { currentUser, followUps, siteVisits } = useLmsStore();
@@ -21,9 +22,11 @@ export function Header({ onMenuClick }: { onMenuClick: () => void }) {
   const [showNotifications, setShowNotifications] = useState(false);
   const [showProfileMenu, setShowProfileMenu] = useState(false);
 
-  // Notifications calculation
-  const todayStr = new Date().toISOString().split('T')[0];
-  const todayFollowUps = followUps.filter((f) => f.scheduledDate <= todayStr && f.status !== 'Completed');
+  // Notifications calculation using local calendar date
+  const todayStr = getLocalDateString();
+  const todayFollowUps = followUps.filter(
+    (f) => f.scheduledDate <= todayStr && isFollowUpOpen(f)
+  );
   const todayVisits = siteVisits.filter((v) => v.visitDate === todayStr && v.status === 'Scheduled');
   const totalNotifications = todayFollowUps.length + todayVisits.length;
 

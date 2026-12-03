@@ -13,13 +13,11 @@ import {
 } from '@/types';
 import {
   initialProperties,
-  initialSalesAgents,
-  initialFollowUps,
   initialSiteVisits,
-  initialBookings,
   defaultUserSessions,
 } from '@/data/initialData';
 import { generateId } from '@/lib/utils';
+import { getLocalDateString } from '@/lib/followup-helpers';
 import {
   apiListCustomers,
   apiCreateCustomer,
@@ -29,6 +27,28 @@ import {
   apiBulkAssignCustomers,
   apiBulkImportCustomers,
 } from '@/lib/customers-api';
+import {
+  apiListAgents,
+  apiCreateAgent,
+  apiUpdateAgent,
+  apiDeleteAgent,
+} from '@/lib/agents-api';
+import {
+  apiListFollowUps,
+  apiCreateFollowUp,
+  apiUpdateFollowUp,
+  apiDeleteFollowUp,
+} from '@/lib/followups-api';
+import {
+  apiListBookings,
+  apiCreateBooking,
+  apiUpdateBooking,
+  apiDeleteBooking,
+} from '@/lib/bookings-api';
+import {
+  reconcileAgentMetrics,
+  buildAgentInitialsAvatar,
+} from '@/lib/agent-metrics';
 
 const VALID_STAGES: LeadStatus[] = [
   'New',
@@ -61,6 +81,17 @@ interface LmsState {
   firestoreStatus: 'idle' | 'syncing' | 'connected' | 'error';
   firestoreError: string | null;
   isDbEmpty: boolean;
+  isLoadingAgents: boolean;
+  agentsStatus: 'idle' | 'syncing' | 'connected' | 'error';
+  agentsError: string | null;
+  followUpsSelectedMonthKey: string;
+  isLoadingFollowUps: boolean;
+  followUpsStatus: 'idle' | 'syncing' | 'connected' | 'error';
+  followUpsError: string | null;
+  bookingsSelectedMonthKey: string;
+  isLoadingBookings: boolean;
+  bookingsStatus: 'idle' | 'syncing' | 'connected' | 'error';
+  bookingsError: string | null;
   properties: Property[];
   agents: SalesAgent[];
   followUps: FollowUp[];
@@ -72,9 +103,14 @@ interface LmsState {
   searchQuery: string;
   setSearchQuery: (query: string) => void;
   setSelectedMonthKey: (monthKey: string) => void;
+  setFollowUpsSelectedMonthKey: (monthKey: string) => void;
+  setBookingsSelectedMonthKey: (monthKey: string) => void;
 
-  // Firestore Customer Sync actions
+  // Firestore Sync actions
   fetchCustomersFromDb: (monthKey?: string) => Promise<void>;
+  fetchAgentsFromDb: () => Promise<void>;
+  fetchFollowUpsFromDb: (monthKey?: string) => Promise<void>;
+  fetchBookingsFromDb: (monthKey?: string) => Promise<void>;
 
   // Actions
   setCurrentUser: (user: UserSession) => void;
@@ -85,6 +121,7 @@ interface LmsState {
   updateLead: (id: string, updates: Partial<Lead>) => Promise<void>;
   deleteLead: (id: string) => Promise<void>;
   assignLead: (leadId: string, agentId: string, agentName: string) => Promise<void>;
+  unassignLead: (leadId: string) => Promise<void>;
   bulkAssignLeads: (leadIds: string[], agentId: string, agentName: string) => Promise<void>;
   addLeadNote: (leadId: string, noteText: string, authorName?: string) => Promise<void>;
   updateLeadStatus: (leadId: string, newStatus: LeadStatus, lostReason?: string) => Promise<void>;
@@ -95,25 +132,25 @@ interface LmsState {
   updateProperty: (id: string, updates: Partial<Property>) => void;
   deleteProperty: (id: string) => void;
 
-  // Follow-up actions
-  addFollowUp: (followUpData: Partial<FollowUp>) => FollowUp;
-  updateFollowUp: (id: string, updates: Partial<FollowUp>) => void;
-  deleteFollowUp: (id: string) => void;
+  // Follow-up actions (awaitable Firestore-persisted with automatic rollback)
+  addFollowUp: (followUpData: Partial<FollowUp>) => Promise<FollowUp>;
+  updateFollowUp: (id: string, updates: Partial<FollowUp>) => Promise<void>;
+  deleteFollowUp: (id: string) => Promise<void>;
 
   // Site Visit actions
   addSiteVisit: (visitData: Partial<SiteVisit>) => SiteVisit;
   updateSiteVisit: (id: string, updates: Partial<SiteVisit>) => void;
   deleteSiteVisit: (id: string) => void;
 
-  // Booking actions
-  addBooking: (bookingData: Partial<Booking>) => Booking;
-  updateBooking: (id: string, updates: Partial<Booking>) => void;
-  deleteBooking: (id: string) => void;
+  // Booking actions (awaitable Firestore-persisted with automatic rollback)
+  addBooking: (bookingData: Partial<Booking>) => Promise<Booking>;
+  updateBooking: (id: string, updates: Partial<Booking>) => Promise<void>;
+  deleteBooking: (id: string) => Promise<void>;
 
-  // Agent actions
-  addAgent: (agentData: Partial<SalesAgent>) => SalesAgent;
-  updateAgent: (id: string, updates: Partial<SalesAgent>) => void;
-  deleteAgent: (id: string) => void;
+  // Agent actions (awaitable Firestore-persisted with optimistic rollback on error)
+  addAgent: (agentData: Partial<SalesAgent>) => Promise<SalesAgent>;
+  updateAgent: (id: string, updates: Partial<SalesAgent>) => Promise<void>;
+  deleteAgent: (id: string) => Promise<void>;
 
   // System actions
   resetDemoData: () => void;
@@ -123,25 +160,52 @@ export const useLmsStore = create<LmsState>()(
   persist(
     (set, get) => {
       // Shared Firestore sync runner with automatic rollback if DB write fails
-      const runDbSync = async <T>(
+      const runStatusSync = async <T>(
+        statusKey: 'firestoreStatus' | 'agentsStatus' | 'followUpsStatus' | 'bookingsStatus',
+        errorKey: 'firestoreError' | 'agentsError' | 'followUpsError' | 'bookingsError',
         task: Promise<T>,
-        rollbackSnapshot?: Partial<Pick<LmsState, 'leads' | 'agents' | 'followUps' | 'siteVisits'>>
+        rollbackSnapshot?: Partial<LmsState>,
+        onSuccessExtra?: Partial<LmsState>
       ): Promise<T> => {
-        set({ firestoreStatus: 'syncing', firestoreError: null });
+        set({ [statusKey]: 'syncing', [errorKey]: null } as Partial<LmsState>);
         try {
           const result = await task;
-          set({ firestoreStatus: 'connected', firestoreError: null, isDbEmpty: false });
+          set({
+            [statusKey]: 'connected',
+            [errorKey]: null,
+            ...(onSuccessExtra || {}),
+          } as Partial<LmsState>);
           return result;
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Firestore sync failed';
           set({
             ...(rollbackSnapshot || {}),
-            firestoreStatus: 'error',
-            firestoreError: msg,
-          });
+            [statusKey]: 'error',
+            [errorKey]: msg,
+          } as Partial<LmsState>);
           throw err;
         }
       };
+
+      const runDbSync = <T>(
+        task: Promise<T>,
+        rollbackSnapshot?: Partial<Pick<LmsState, 'leads' | 'agents' | 'followUps' | 'siteVisits'>>
+      ) => runStatusSync('firestoreStatus', 'firestoreError', task, rollbackSnapshot, { isDbEmpty: false });
+
+      const runAgentDbSync = <T>(
+        task: Promise<T>,
+        rollbackSnapshot?: Partial<Pick<LmsState, 'agents'>>
+      ) => runStatusSync('agentsStatus', 'agentsError', task, rollbackSnapshot);
+
+      const runFollowUpDbSync = <T>(
+        task: Promise<T>,
+        rollbackSnapshot?: Partial<Pick<LmsState, 'followUps' | 'leads' | 'agents'>>
+      ) => runStatusSync('followUpsStatus', 'followUpsError', task, rollbackSnapshot);
+
+      const runBookingDbSync = <T>(
+        task: Promise<T>,
+        rollbackSnapshot?: Partial<Pick<LmsState, 'bookings' | 'properties' | 'leads' | 'agents'>>
+      ) => runStatusSync('bookingsStatus', 'bookingsError', task, rollbackSnapshot);
 
       return {
         leads: [],
@@ -151,16 +215,29 @@ export const useLmsStore = create<LmsState>()(
         firestoreStatus: 'idle',
         firestoreError: null,
         isDbEmpty: false,
+        isLoadingAgents: false,
+        agentsStatus: 'idle',
+        agentsError: null,
+        followUpsSelectedMonthKey: 'ALL',
+        isLoadingFollowUps: false,
+        followUpsStatus: 'idle',
+        followUpsError: null,
+        bookingsSelectedMonthKey: 'ALL',
+        isLoadingBookings: false,
+        bookingsStatus: 'idle',
+        bookingsError: null,
         properties: initialProperties,
-        agents: initialSalesAgents,
-        followUps: initialFollowUps,
+        agents: [],
+        followUps: [],
         siteVisits: initialSiteVisits,
-        bookings: initialBookings,
+        bookings: [],
         currentUser: defaultUserSessions.admin,
         searchQuery: '',
 
         setSearchQuery: (query) => set({ searchQuery: query }),
         setSelectedMonthKey: (monthKey) => set({ selectedMonthKey: monthKey }),
+        setFollowUpsSelectedMonthKey: (monthKey) => set({ followUpsSelectedMonthKey: monthKey }),
+        setBookingsSelectedMonthKey: (monthKey) => set({ bookingsSelectedMonthKey: monthKey }),
 
         fetchCustomersFromDb: async (monthKey) => {
           const targetMonth = monthKey ?? get().selectedMonthKey ?? 'ALL';
@@ -174,14 +251,15 @@ export const useLmsStore = create<LmsState>()(
               monthKey: c.monthKey || getMonthKey(c.createdAt),
             }));
 
-            set({
+            set((state) => ({
               leads: normalized,
+              agents: reconcileAgentMetrics(state.agents, normalized),
               monthlyStats: res.monthlyStats || [],
               isLoadingCustomers: false,
               firestoreStatus: 'connected',
               firestoreError: null,
               isDbEmpty: normalized.length === 0 && !hasStats,
-            });
+            }));
           } catch (err) {
             const msg = err instanceof Error ? err.message : 'Unable to reach Firestore';
             set({
@@ -189,6 +267,88 @@ export const useLmsStore = create<LmsState>()(
               isLoadingCustomers: false,
               firestoreStatus: 'error',
               firestoreError: msg,
+            });
+          }
+        },
+
+        fetchAgentsFromDb: async () => {
+          set({ isLoadingAgents: true, agentsStatus: 'syncing', agentsError: null });
+          try {
+            const res = await apiListAgents();
+            set((state) => ({
+              agents: reconcileAgentMetrics(res.agents, state.leads),
+              isLoadingAgents: false,
+              agentsStatus: 'connected',
+              agentsError: null,
+            }));
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Unable to load sales executives from Firestore';
+            set({
+              isLoadingAgents: false,
+              agentsStatus: 'error',
+              agentsError: msg,
+            });
+          }
+        },
+
+        fetchFollowUpsFromDb: async (monthKey) => {
+          const targetMonth = monthKey ?? get().followUpsSelectedMonthKey ?? 'ALL';
+          set({
+            isLoadingFollowUps: true,
+            followUpsStatus: 'syncing',
+            followUpsError: null,
+            followUpsSelectedMonthKey: targetMonth,
+          });
+          try {
+            const res = await apiListFollowUps(targetMonth);
+            set({
+              followUps: res.followUps,
+              isLoadingFollowUps: false,
+              followUpsStatus: 'connected',
+              followUpsError: null,
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Unable to load follow-ups from Firestore';
+            set({
+              isLoadingFollowUps: false,
+              followUpsStatus: 'error',
+              followUpsError: msg,
+            });
+          }
+        },
+
+        fetchBookingsFromDb: async (monthKey) => {
+          const targetMonth = monthKey ?? get().bookingsSelectedMonthKey ?? 'ALL';
+          set({
+            isLoadingBookings: true,
+            bookingsStatus: 'syncing',
+            bookingsError: null,
+            bookingsSelectedMonthKey: targetMonth,
+          });
+          try {
+            const res = await apiListBookings(targetMonth);
+            const activeBookedPropIds = new Set(
+              res.bookings
+                .filter((b) => b.status !== 'Cancelled' && b.propertyId)
+                .map((b) => b.propertyId)
+            );
+            set((state) => ({
+              bookings: res.bookings,
+              properties: state.properties.map((p) =>
+                activeBookedPropIds.has(p.id) && p.status === 'Available'
+                  ? { ...p, status: 'Booked' as const }
+                  : p
+              ),
+              isLoadingBookings: false,
+              bookingsStatus: 'connected',
+              bookingsError: null,
+            }));
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Unable to load bookings from Firestore';
+            set({
+              isLoadingBookings: false,
+              bookingsStatus: 'error',
+              bookingsError: msg,
             });
           }
         },
@@ -256,17 +416,10 @@ export const useLmsStore = create<LmsState>()(
           };
 
           set((state) => {
-            let updatedAgents = state.agents;
-            if (newLead.assignedAgentId) {
-              updatedAgents = state.agents.map((ag) =>
-                ag.id === newLead.assignedAgentId
-                  ? { ...ag, activeLeadsCount: ag.activeLeadsCount + 1 }
-                  : ag
-              );
-            }
+            const nextLeads = [newLead, ...state.leads];
             return {
-              leads: [newLead, ...state.leads],
-              agents: updatedAgents,
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
             };
           });
 
@@ -277,7 +430,7 @@ export const useLmsStore = create<LmsState>()(
         updateLead: async (id, updates) => {
           const now = new Date().toISOString();
           const currentUserName = get().currentUser.name;
-          const snapshot = { leads: get().leads };
+          const snapshot = { leads: get().leads, agents: get().agents };
 
           set((state) => {
             const prevLead = state.leads.find((l) => l.id === id);
@@ -294,28 +447,51 @@ export const useLmsStore = create<LmsState>()(
               });
             }
 
-            if (updates.assignedAgentId && updates.assignedAgentId !== prevLead.assignedAgentId) {
+            const hasAgentUpdate = updates.assignedAgentId !== undefined;
+            const nextAgentId = hasAgentUpdate
+              ? updates.assignedAgentId || undefined
+              : prevLead.assignedAgentId;
+            const isUnassigning = hasAgentUpdate && !nextAgentId;
+            const nextAgentName = isUnassigning
+              ? undefined
+              : hasAgentUpdate
+              ? updates.assignedAgentName || prevLead.assignedAgentName
+              : prevLead.assignedAgentName;
+
+            if (hasAgentUpdate && (nextAgentId || '') !== (prevLead.assignedAgentId || '')) {
               updatedActivities.unshift({
                 id: `act-${Date.now() + 1}`,
                 type: 'assigned',
-                description: `Reassigned to ${updates.assignedAgentName || 'Agent'}`,
+                description: nextAgentId
+                  ? `Reassigned to ${nextAgentName || 'Agent'}`
+                  : 'Lead unassigned',
                 timestamp: now,
                 userName: currentUserName,
               });
             }
 
+            const nextLeads = state.leads.map((l) =>
+              l.id === id
+                ? {
+                  ...l,
+                  ...updates,
+                  assignedAgentId: nextAgentId,
+                  assignedAgentName: nextAgentName,
+                  assignedAt: isUnassigning
+                    ? null
+                    : nextAgentId && nextAgentId !== prevLead.assignedAgentId
+                    ? now
+                    : l.assignedAt ?? null,
+                  status: normalizeClientStatus(updates.status || l.status),
+                  updatedAt: now,
+                  activities: updatedActivities,
+                }
+                : l
+            );
+
             return {
-              leads: state.leads.map((l) =>
-                l.id === id
-                  ? {
-                    ...l,
-                    ...updates,
-                    status: normalizeClientStatus(updates.status || l.status),
-                    updatedAt: now,
-                    activities: updatedActivities,
-                  }
-                  : l
-              ),
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
             };
           });
 
@@ -325,20 +501,34 @@ export const useLmsStore = create<LmsState>()(
         deleteLead: async (id) => {
           const snapshot = {
             leads: get().leads,
+            agents: get().agents,
             followUps: get().followUps,
             siteVisits: get().siteVisits,
           };
 
-          set((state) => ({
-            leads: state.leads.filter((l) => l.id !== id),
-            followUps: state.followUps.filter((f) => f.leadId !== id),
-            siteVisits: state.siteVisits.filter((s) => s.leadId !== id),
-          }));
+          set((state) => {
+            const nextLeads = state.leads.filter((l) => l.id !== id);
+            return {
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
+              followUps: state.followUps.filter((f) => f.leadId !== id),
+              siteVisits: state.siteVisits.filter((s) => s.leadId !== id),
+            };
+          });
 
           await runDbSync(apiDeleteCustomer(id), snapshot);
         },
 
         assignLead: async (leadId, agentId, agentName) => {
+          if (!agentId) {
+            return get().unassignLead(leadId);
+          }
+
+          const existing = get().leads.find((l) => l.id === leadId);
+          if (existing && existing.assignedAgentId === agentId) {
+            return;
+          }
+
           const now = new Date().toISOString();
           const currentUserName = get().currentUser.name;
           const snapshot = { leads: get().leads, agents: get().agents };
@@ -347,9 +537,7 @@ export const useLmsStore = create<LmsState>()(
             const lead = state.leads.find((l) => l.id === leadId);
             if (!lead) return state;
 
-            const oldAgentId = lead.assignedAgentId;
             const newStatus = normalizeClientStatus(lead.status);
-
             const updatedActivities = [
               {
                 id: `act-${Date.now()}`,
@@ -361,31 +549,23 @@ export const useLmsStore = create<LmsState>()(
               ...lead.activities,
             ];
 
-            const updatedAgents = state.agents.map((ag) => {
-              if (ag.id === agentId) {
-                return { ...ag, activeLeadsCount: ag.activeLeadsCount + 1 };
-              }
-              if (oldAgentId && ag.id === oldAgentId) {
-                return { ...ag, activeLeadsCount: Math.max(0, ag.activeLeadsCount - 1) };
-              }
-              return ag;
-            });
+            const nextLeads = state.leads.map((l) =>
+              l.id === leadId
+                ? {
+                  ...l,
+                  assignedAgentId: agentId,
+                  assignedAgentName: agentName,
+                  assignedAt: now,
+                  status: newStatus,
+                  updatedAt: now,
+                  activities: updatedActivities,
+                }
+                : l
+            );
 
             return {
-              agents: updatedAgents,
-              leads: state.leads.map((l) =>
-                l.id === leadId
-                  ? {
-                    ...l,
-                    assignedAgentId: agentId,
-                    assignedAgentName: agentName,
-                    assignedAt: now,
-                    status: newStatus,
-                    updatedAt: now,
-                    activities: updatedActivities,
-                  }
-                  : l
-              ),
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
             };
           });
 
@@ -395,49 +575,90 @@ export const useLmsStore = create<LmsState>()(
           );
         },
 
+        unassignLead: async (leadId) => {
+          const existing = get().leads.find((l) => l.id === leadId);
+          if (!existing || !existing.assignedAgentId) return;
+
+          const now = new Date().toISOString();
+          const currentUserName = get().currentUser.name;
+          const snapshot = { leads: get().leads, agents: get().agents };
+
+          set((state) => {
+            const lead = state.leads.find((l) => l.id === leadId);
+            if (!lead) return state;
+
+            const nextLeads = state.leads.map((l) =>
+              l.id === leadId
+                ? {
+                  ...l,
+                  assignedAgentId: undefined,
+                  assignedAgentName: undefined,
+                  assignedAt: null,
+                  updatedAt: now,
+                  activities: [
+                    {
+                      id: `act-${Date.now()}`,
+                      type: 'assigned' as const,
+                      description: 'Lead unassigned',
+                      timestamp: now,
+                      userName: currentUserName,
+                    },
+                    ...l.activities,
+                  ],
+                }
+                : l
+            );
+
+            return {
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
+            };
+          });
+
+          await runDbSync(
+            apiUpdateCustomer(
+              leadId,
+              { assignedAgentId: null, assignedAgentName: null },
+              currentUserName
+            ),
+            snapshot
+          );
+        },
+
         bulkAssignLeads: async (leadIds, agentId, agentName) => {
+          if (leadIds.length === 0) return;
+
           const now = new Date().toISOString();
           const currentUserName = get().currentUser.name;
           const snapshot = { leads: get().leads, agents: get().agents };
 
           set((state) => {
             const leadIdSet = new Set(leadIds);
-            let assignedCount = 0;
-
-            const updatedLeads = state.leads.map((l) => {
-              if (leadIdSet.has(l.id)) {
-                assignedCount++;
-                return {
-                  ...l,
-                  assignedAgentId: agentId,
-                  assignedAgentName: agentName,
-                  assignedAt: now,
-                  status: normalizeClientStatus(l.status),
-                  updatedAt: now,
-                  activities: [
-                    {
-                      id: `act-${Date.now()}-${l.id}`,
-                      type: 'assigned' as const,
-                      description: `Assigned in bulk to ${agentName}`,
-                      timestamp: now,
-                      userName: currentUserName,
-                    },
-                    ...l.activities,
-                  ],
-                };
-              }
-              return l;
+            const nextLeads = state.leads.map((l) => {
+              if (!leadIdSet.has(l.id)) return l;
+              return {
+                ...l,
+                assignedAgentId: agentId,
+                assignedAgentName: agentName,
+                assignedAt: now,
+                status: normalizeClientStatus(l.status),
+                updatedAt: now,
+                activities: [
+                  {
+                    id: `act-${Date.now()}-${l.id}`,
+                    type: 'assigned' as const,
+                    description: `Assigned in bulk to ${agentName}`,
+                    timestamp: now,
+                    userName: currentUserName,
+                  },
+                  ...l.activities,
+                ],
+              };
             });
 
-            const updatedAgents = state.agents.map((ag) =>
-              ag.id === agentId
-                ? { ...ag, activeLeadsCount: ag.activeLeadsCount + assignedCount }
-                : ag
-            );
-
             return {
-              leads: updatedLeads,
-              agents: updatedAgents,
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
             };
           });
 
@@ -495,44 +716,31 @@ export const useLmsStore = create<LmsState>()(
             const lead = state.leads.find((l) => l.id === leadId);
             if (!lead) return state;
 
-            const isNowConverted = normalizedNext === 'Won' && lead.status !== 'Won';
-
-            let updatedAgents = state.agents;
-            if (isNowConverted && lead.assignedAgentId) {
-              updatedAgents = state.agents.map((ag) =>
-                ag.id === lead.assignedAgentId
-                  ? {
-                    ...ag,
-                    convertedLeadsCount: ag.convertedLeadsCount + 1,
-                    totalSalesValue: ag.totalSalesValue + (lead.budget || 0),
-                  }
-                  : ag
-              );
-            }
+            const nextLeads = state.leads.map((l) =>
+              l.id === leadId
+                ? {
+                  ...l,
+                  status: normalizedNext,
+                  lostReason: normalizedNext === 'Lost' ? (lostReason ?? l.lostReason ?? null) : null,
+                  updatedAt: now,
+                  activities: [
+                    {
+                      id: `act-${Date.now()}`,
+                      type: 'status_change',
+                      description: `Status changed to ${normalizedNext}${normalizedNext === 'Lost' && lostReason ? ` (${lostReason})` : ''
+                        }`,
+                      timestamp: now,
+                      userName: currentUserName,
+                    },
+                    ...l.activities,
+                  ],
+                }
+                : l
+            );
 
             return {
-              agents: updatedAgents,
-              leads: state.leads.map((l) =>
-                l.id === leadId
-                  ? {
-                    ...l,
-                    status: normalizedNext,
-                    lostReason: normalizedNext === 'Lost' ? (lostReason ?? l.lostReason ?? null) : null,
-                    updatedAt: now,
-                    activities: [
-                      {
-                        id: `act-${Date.now()}`,
-                        type: 'status_change',
-                        description: `Status changed to ${normalizedNext}${normalizedNext === 'Lost' && lostReason ? ` (${lostReason})` : ''
-                          }`,
-                        timestamp: now,
-                        userName: currentUserName,
-                      },
-                      ...l.activities,
-                    ],
-                  }
-                  : l
-              ),
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
             };
           });
 
@@ -552,7 +760,7 @@ export const useLmsStore = create<LmsState>()(
         importLeads: async (imported) => {
           const now = new Date().toISOString();
           const currentUserName = get().currentUser.name;
-          const snapshot = { leads: get().leads };
+          const snapshot = { leads: get().leads, agents: get().agents };
           let count = 0;
 
           const newLeads: Lead[] = imported.map((item, idx) => {
@@ -592,9 +800,13 @@ export const useLmsStore = create<LmsState>()(
             };
           });
 
-          set((state) => ({
-            leads: [...newLeads, ...state.leads],
-          }));
+          set((state) => {
+            const nextLeads = [...newLeads, ...state.leads];
+            return {
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
+            };
+          });
 
           await runDbSync(apiBulkImportCustomers(newLeads, currentUserName), snapshot);
           return count;
@@ -644,66 +856,172 @@ export const useLmsStore = create<LmsState>()(
           }));
         },
 
-        // Follow-ups
-        addFollowUp: (data) => {
+        // Follow-ups (Firestore-persisted with customer timeline sync)
+        addFollowUp: async (data) => {
           const id = generateId('FLP');
           const now = new Date().toISOString();
+          const currentUserName = get().currentUser.name;
+          const scheduledDate = data.scheduledDate || getLocalDateString();
+          const snapshot = { followUps: get().followUps, leads: get().leads, agents: get().agents };
+
           const newFlp: FollowUp = {
             id,
+            monthKey: data.monthKey || scheduledDate.slice(0, 7),
             leadId: data.leadId || '',
-            leadName: data.leadName || 'Lead',
+            leadName: data.leadName || 'Customer',
             propertyName: data.propertyName,
-            agentId: data.agentId || get().currentUser.id,
-            agentName: data.agentName || get().currentUser.name,
-            scheduledDate: data.scheduledDate || now.split('T')[0],
+            agentId: data.agentId || '',
+            agentName: data.agentName || 'Unassigned',
+            scheduledDate,
             scheduledTime: data.scheduledTime || '11:00 AM',
             type: data.type || 'Call',
             status: data.status || 'Pending',
             notes: data.notes || '',
+            feedback: data.feedback ?? null,
+            nextFollowUpDate: data.nextFollowUpDate ?? null,
+            completedAt: data.status === 'Completed' ? now : null,
             createdAt: now,
+            updatedAt: now,
           };
 
           set((state) => {
-            // Also update lead's follow-up date and add note
             const updatedLeads = state.leads.map((l) =>
               l.id === newFlp.leadId
                 ? {
                   ...l,
                   followUpDate: newFlp.scheduledDate,
                   status: l.status === 'New' ? ('Contacted' as LeadStatus) : l.status,
+                  updatedAt: now,
                   notes: [
                     {
                       id: `note-${Date.now()}`,
                       text: `Follow-up scheduled (${newFlp.type}) for ${newFlp.scheduledDate} ${newFlp.scheduledTime}: ${newFlp.notes}`,
                       createdAt: now,
-                      authorName: newFlp.agentName,
-                      stage: 'Contacted',
+                      authorName: currentUserName,
+                      stage: l.status === 'New' ? ('Contacted' as LeadStatus) : l.status,
                     },
                     ...l.notes,
+                  ],
+                  activities: [
+                    {
+                      id: `act-${Date.now()}`,
+                      type: 'followup_created',
+                      description: `Scheduled ${newFlp.type} follow-up for ${newFlp.scheduledDate} at ${newFlp.scheduledTime}`,
+                      timestamp: now,
+                      userName: currentUserName,
+                    },
+                    ...l.activities,
                   ],
                 }
                 : l
             );
 
             return {
-              followUps: [newFlp, ...state.followUps],
+              followUps: [newFlp, ...state.followUps].sort((a, b) =>
+                a.scheduledDate.localeCompare(b.scheduledDate)
+              ),
+              leads: updatedLeads,
+              agents: reconcileAgentMetrics(state.agents, updatedLeads),
+            };
+          });
+
+          const res = await runFollowUpDbSync(
+            apiCreateFollowUp(newFlp, currentUserName),
+            snapshot
+          );
+
+          set((state) => {
+            const nextLeads = res.updatedCustomer
+              ? state.leads.map((l) => (l.id === res.updatedCustomer!.id ? res.updatedCustomer! : l))
+              : state.leads;
+            return {
+              followUps: state.followUps
+                .map((f) => (f.id === id ? res.followUp : f))
+                .sort((a, b) => a.scheduledDate.localeCompare(b.scheduledDate)),
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
+            };
+          });
+
+          return res.followUp;
+        },
+
+        updateFollowUp: async (id, updates) => {
+          const now = new Date().toISOString();
+          const currentUserName = get().currentUser.name;
+          const prevFollowUp = get().followUps.find((f) => f.id === id);
+          if (!prevFollowUp) return;
+
+          const snapshot = { followUps: get().followUps, leads: get().leads, agents: get().agents };
+
+          set((state) => {
+            const nextScheduledDate = updates.scheduledDate || prevFollowUp.scheduledDate;
+            const nextStatus = updates.status || prevFollowUp.status;
+
+            const updatedFollowUps = state.followUps
+              .map((f) =>
+                f.id === id
+                  ? {
+                    ...f,
+                    ...updates,
+                    scheduledDate: nextScheduledDate,
+                    monthKey: nextScheduledDate.slice(0, 7),
+                    status: nextStatus,
+                    completedAt:
+                      nextStatus === 'Completed' ? updates.completedAt || f.completedAt || now : null,
+                    updatedAt: now,
+                  }
+                  : f
+              )
+              .sort((a, b) => a.scheduledDate.localeCompare(b.scheduledDate));
+
+            const nextFollowUpDateForLead =
+              updates.nextFollowUpDate ||
+              (updates.scheduledDate && updates.scheduledDate !== prevFollowUp.scheduledDate
+                ? updates.scheduledDate
+                : undefined);
+
+            const updatedLeads = nextFollowUpDateForLead && prevFollowUp.leadId
+              ? state.leads.map((l) =>
+                l.id === prevFollowUp.leadId
+                  ? { ...l, followUpDate: nextFollowUpDateForLead, updatedAt: now }
+                  : l
+              )
+              : state.leads;
+
+            return {
+              followUps: updatedFollowUps,
               leads: updatedLeads,
             };
           });
 
-          return newFlp;
+          const res = await runFollowUpDbSync(
+            apiUpdateFollowUp(id, updates, currentUserName),
+            snapshot
+          );
+
+          set((state) => {
+            const nextLeads = res.updatedCustomer
+              ? state.leads.map((l) => (l.id === res.updatedCustomer!.id ? res.updatedCustomer! : l))
+              : state.leads;
+            return {
+              followUps: state.followUps
+                .map((f) => (f.id === id ? res.followUp : f))
+                .sort((a, b) => a.scheduledDate.localeCompare(b.scheduledDate)),
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
+            };
+          });
         },
 
-        updateFollowUp: (id, updates) => {
-          set((state) => ({
-            followUps: state.followUps.map((f) => (f.id === id ? { ...f, ...updates } : f)),
-          }));
-        },
+        deleteFollowUp: async (id) => {
+          const snapshot = { followUps: get().followUps };
 
-        deleteFollowUp: (id) => {
           set((state) => ({
             followUps: state.followUps.filter((f) => f.id !== id),
           }));
+
+          await runFollowUpDbSync(apiDeleteFollowUp(id), snapshot);
         },
 
         // Site Visits
@@ -784,155 +1102,322 @@ export const useLmsStore = create<LmsState>()(
           }));
         },
 
-        // Bookings
-        addBooking: (data) => {
+        // Bookings (Firestore-persisted with customer Won sync & rollback)
+        addBooking: async (data) => {
           const id = generateId('BKG');
           const now = new Date().toISOString();
-          const agreementNumber = data.agreementNumber || `AGR-${Date.now().toString().slice(-6)}`;
+          const currentUserName = get().currentUser.name;
+          const bookingDate = data.bookingDate || getLocalDateString();
+          const agreementNumber =
+            data.agreementNumber || `AGR-${Date.now().toString().slice(-6)}`;
+          const snapshot = {
+            bookings: get().bookings,
+            properties: get().properties,
+            leads: get().leads,
+            agents: get().agents,
+          };
 
           const newBooking: Booking = {
             id,
+            monthKey: data.monthKey || bookingDate.slice(0, 7),
             leadId: data.leadId || '',
             customerName: data.customerName || 'Customer',
-            customerPhone: data.customerPhone || '+91 90000 00000',
-            customerEmail: data.customerEmail || 'customer@example.com',
+            customerPhone: data.customerPhone || '',
+            customerEmail: data.customerEmail || '',
             propertyId: data.propertyId || '',
             propertyName: data.propertyName || 'Property',
-            propertyPrice: data.propertyPrice || 10000000,
-            bookingAmount: data.bookingAmount || 500000,
+            propertyPrice: Number(data.propertyPrice) || 10000000,
+            bookingAmount: Number(data.bookingAmount) || 500000,
             paymentStatus: data.paymentStatus || 'Completed',
-            agentId: data.agentId || get().currentUser.id,
-            agentName: data.agentName || get().currentUser.name,
-            bookingDate: data.bookingDate || now.split('T')[0],
+            agentId: data.agentId || '',
+            agentName: data.agentName || 'Unassigned',
+            bookingDate,
             status: data.status || 'Confirmed',
             agreementNumber,
             paymentMethod: data.paymentMethod || 'Bank Transfer',
-            notes: data.notes,
+            notes: data.notes ?? null,
+            createdAt: now,
+            updatedAt: now,
           };
 
           set((state) => {
-            // CRITICAL REQUIREMENT:
-            // 1. Mark Property as "Booked"
-            // 2. Mark Lead as "Booked"
-            // 3. Update agent stats
-            const updatedProperties = state.properties.map((p) =>
-              p.id === newBooking.propertyId ? { ...p, status: 'Booked' as const } : p
-            );
+            const updatedProperties =
+              newBooking.status !== 'Cancelled' && newBooking.propertyId
+                ? state.properties.map((p) =>
+                    p.id === newBooking.propertyId ? { ...p, status: 'Booked' as const } : p
+                  )
+                : state.properties;
 
             const updatedLeads = state.leads.map((l) =>
               l.id === newBooking.leadId
                 ? {
                   ...l,
-                  status: 'Won' as LeadStatus,
+                  status: newBooking.status !== 'Cancelled' ? ('Won' as LeadStatus) : l.status,
+                  updatedAt: now,
                   notes: [
                     {
                       id: `note-${Date.now()}`,
-                      text: `Booking confirmed! Agreement #${agreementNumber}. Booking Amount: ₹${newBooking.bookingAmount.toLocaleString('en-IN')}`,
+                      text: `Booking ${newBooking.status}! Agreement #${agreementNumber}. Booking Amount: ₹${newBooking.bookingAmount.toLocaleString('en-IN')}`,
                       createdAt: now,
-                      authorName: newBooking.agentName,
+                      authorName: currentUserName,
                       stage: 'Won',
                     },
                     ...l.notes,
                   ],
+                  activities: [
+                    {
+                      id: `act-${Date.now()}`,
+                      type: 'booked' as const,
+                      description: `Booking #${agreementNumber} (${newBooking.status}) created for ${newBooking.propertyName}`,
+                      timestamp: now,
+                      userName: currentUserName,
+                    },
+                    ...l.activities,
+                  ],
                 }
                 : l
-            );
-
-            const updatedAgents = state.agents.map((ag) =>
-              ag.id === newBooking.agentId
-                ? {
-                  ...ag,
-                  convertedLeadsCount: ag.convertedLeadsCount + 1,
-                  totalSalesValue: ag.totalSalesValue + newBooking.propertyPrice,
-                }
-                : ag
             );
 
             return {
               bookings: [newBooking, ...state.bookings],
               properties: updatedProperties,
               leads: updatedLeads,
-              agents: updatedAgents,
+              agents: reconcileAgentMetrics(state.agents, updatedLeads),
             };
           });
 
-          return newBooking;
+          const res = await runBookingDbSync(
+            apiCreateBooking(newBooking, currentUserName),
+            snapshot
+          );
+
+          set((state) => {
+            const nextLeads = res.updatedCustomer
+              ? state.leads.map((l) => (l.id === res.updatedCustomer!.id ? res.updatedCustomer! : l))
+              : state.leads;
+            return {
+              bookings: state.bookings.map((b) => (b.id === id ? res.booking : b)),
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
+            };
+          });
+
+          return res.booking;
         },
 
-        updateBooking: (id, updates) => {
-          set((state) => {
-            const booking = state.bookings.find((b) => b.id === id);
-            if (!booking) return state;
+        updateBooking: async (id, updates) => {
+          const now = new Date().toISOString();
+          const currentUserName = get().currentUser.name;
+          const prevBooking = get().bookings.find((b) => b.id === id);
+          if (!prevBooking) return;
 
-            // If booking status becomes Cancelled, reset property to Available
+          const nextStatus = updates.status || prevBooking.status;
+          if (
+            prevBooking.status === 'Cancelled' &&
+            nextStatus !== 'Cancelled' &&
+            prevBooking.propertyId
+          ) {
+            const prop = get().properties.find((p) => p.id === prevBooking.propertyId);
+            const occupiedByOther = get().bookings.some(
+              (b) =>
+                b.id !== id &&
+                b.propertyId === prevBooking.propertyId &&
+                b.status !== 'Cancelled'
+            );
+            if (occupiedByOther || (prop && (prop.status === 'Booked' || prop.status === 'Sold'))) {
+              throw new Error(
+                `Property "${prevBooking.propertyName}" is already reserved or sold. Cannot reactivate booking.`
+              );
+            }
+          }
+
+          const snapshot = {
+            bookings: get().bookings,
+            properties: get().properties,
+            leads: get().leads,
+            agents: get().agents,
+          };
+
+          set((state) => {
+            const nextBookings = state.bookings.map((b) =>
+              b.id === id
+                ? {
+                  ...b,
+                  ...updates,
+                  monthKey: (updates.bookingDate || b.bookingDate).slice(0, 7),
+                  updatedAt: now,
+                }
+                : b
+            );
+
             let updatedProperties = state.properties;
-            if (updates.status === 'Cancelled' && booking.propertyId) {
+            if (updates.status && prevBooking.propertyId) {
+              const stillBooked = nextBookings.some(
+                (b) => b.propertyId === prevBooking.propertyId && b.status !== 'Cancelled'
+              );
               updatedProperties = state.properties.map((p) =>
-                p.id === booking.propertyId ? { ...p, status: 'Available' as const } : p
+                p.id === prevBooking.propertyId
+                  ? { ...p, status: stillBooked ? ('Booked' as const) : ('Available' as const) }
+                  : p
               );
             }
 
             return {
-              bookings: state.bookings.map((b) => (b.id === id ? { ...b, ...updates } : b)),
+              bookings: nextBookings,
               properties: updatedProperties,
             };
           });
-        },
 
-        deleteBooking: (id) => {
+          const res = await runBookingDbSync(
+            apiUpdateBooking(id, updates, currentUserName),
+            snapshot
+          );
+
           set((state) => {
-            const booking = state.bookings.find((b) => b.id === id);
-            let updatedProps = state.properties;
-            if (booking && booking.propertyId) {
-              updatedProps = state.properties.map((p) =>
-                p.id === booking.propertyId ? { ...p, status: 'Available' as const } : p
-              );
-            }
-
+            const nextLeads = res.updatedCustomer
+              ? state.leads.map((l) => (l.id === res.updatedCustomer!.id ? res.updatedCustomer! : l))
+              : state.leads;
             return {
-              bookings: state.bookings.filter((b) => b.id !== id),
-              properties: updatedProps,
+              bookings: state.bookings.map((b) => (b.id === id ? res.booking : b)),
+              leads: nextLeads,
+              agents: reconcileAgentMetrics(state.agents, nextLeads),
             };
           });
         },
 
-        // Agents
-        addAgent: (data) => {
+        deleteBooking: async (id) => {
+          const currentUserName = get().currentUser.name;
+          const booking = get().bookings.find((b) => b.id === id);
+          if (!booking) return;
+
+          const snapshot = {
+            bookings: get().bookings,
+            properties: get().properties,
+            leads: get().leads,
+            agents: get().agents,
+          };
+
+          set((state) => {
+            const remaining = state.bookings.filter((b) => b.id !== id);
+            const stillBooked = booking.propertyId
+              ? remaining.some(
+                  (b) => b.propertyId === booking.propertyId && b.status !== 'Cancelled'
+                )
+              : false;
+            const updatedProps = booking.propertyId
+              ? state.properties.map((p) =>
+                  p.id === booking.propertyId
+                    ? { ...p, status: stillBooked ? ('Booked' as const) : ('Available' as const) }
+                    : p
+                )
+              : state.properties;
+
+            return {
+              bookings: remaining,
+              properties: updatedProps,
+            };
+          });
+
+          const res = await runBookingDbSync(
+            apiDeleteBooking(id, currentUserName),
+            snapshot
+          );
+
+          if (res.updatedCustomer) {
+            set((state) => {
+              const nextLeads = state.leads.map((l) =>
+                l.id === res.updatedCustomer!.id ? res.updatedCustomer! : l
+              );
+              return {
+                leads: nextLeads,
+                agents: reconcileAgentMetrics(state.agents, nextLeads),
+              };
+            });
+          }
+        },
+
+        // Agents (Firestore-persisted)
+        addAgent: async (data) => {
+          const now = new Date().toISOString();
           const id = generateId('AGT');
+          const name = String(data.name || 'New Executive').trim() || 'New Executive';
+          const snapshot = { agents: get().agents };
+
           const newAgent: SalesAgent = {
             id,
-            name: data.name || 'New Executive',
-            email: data.email || 'agent@kalaivani.in',
-            phone: data.phone || '+91 90000 00000',
+            name,
+            email: String(data.email || '').trim(),
+            phone: String(data.phone || '+91 90000 00000').trim(),
             role: data.role || 'Sales Executive',
-            avatar:
-              data.avatar ||
-              'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=150&auto=format&fit=crop&q=80',
+            avatar: String(data.avatar || '').trim() || buildAgentInitialsAvatar(name),
             activeLeadsCount: 0,
             convertedLeadsCount: 0,
             totalSalesValue: 0,
             status: data.status || 'Active',
-            maxLeadCapacity: data.maxLeadCapacity || 25,
-            department: data.department || 'Residential Sales',
+            maxLeadCapacity: Math.max(1, Math.round(Number(data.maxLeadCapacity) || 25)),
+            department: String(data.department || 'Residential Sales').trim() || 'Residential Sales',
+            createdAt: now,
+            updatedAt: now,
           };
 
           set((state) => ({
-            agents: [...state.agents, newAgent],
+            agents: reconcileAgentMetrics([...state.agents, newAgent], state.leads).sort((a, b) =>
+              a.name.localeCompare(b.name)
+            ),
           }));
 
-          return newAgent;
+          const res = await runAgentDbSync(apiCreateAgent(newAgent), snapshot);
+          return res.agent;
         },
 
-        updateAgent: (id, updates) => {
-          set((state) => ({
-            agents: state.agents.map((ag) => (ag.id === id ? { ...ag, ...updates } : ag)),
-          }));
+        updateAgent: async (id, updates) => {
+          const now = new Date().toISOString();
+          const snapshot = { agents: get().agents };
+
+          set((state) => {
+            const nextAgents = state.agents.map((ag) => {
+              if (ag.id !== id) return ag;
+              const nextName =
+                updates.name !== undefined ? String(updates.name).trim() || ag.name : ag.name;
+              const hadAutoAvatar = !ag.avatar || ag.avatar.startsWith('data:image/svg+xml');
+              const nextAvatar =
+                updates.avatar !== undefined
+                  ? String(updates.avatar).trim() || buildAgentInitialsAvatar(nextName)
+                  : hadAutoAvatar
+                  ? buildAgentInitialsAvatar(nextName)
+                  : ag.avatar;
+
+              return {
+                ...ag,
+                ...updates,
+                name: nextName,
+                avatar: nextAvatar,
+                maxLeadCapacity:
+                  updates.maxLeadCapacity !== undefined
+                    ? Math.max(1, Math.round(Number(updates.maxLeadCapacity) || ag.maxLeadCapacity))
+                    : ag.maxLeadCapacity,
+                updatedAt: now,
+              };
+            });
+
+            return {
+              agents: reconcileAgentMetrics(nextAgents, state.leads).sort((a, b) =>
+                a.name.localeCompare(b.name)
+              ),
+            };
+          });
+
+          await runAgentDbSync(apiUpdateAgent(id, updates), snapshot);
         },
 
-        deleteAgent: (id) => {
+        deleteAgent: async (id) => {
+          const snapshot = { agents: get().agents };
+
           set((state) => ({
             agents: state.agents.filter((ag) => ag.id !== id),
           }));
+
+          await runAgentDbSync(apiDeleteAgent(id), snapshot);
         },
 
         // Reset Demo Data
@@ -940,27 +1425,38 @@ export const useLmsStore = create<LmsState>()(
           set({
             leads: [],
             properties: initialProperties,
-            agents: initialSalesAgents,
-            followUps: initialFollowUps,
+            agents: [],
+            followUps: [],
             siteVisits: initialSiteVisits,
-            bookings: initialBookings,
+            bookings: [],
             currentUser: defaultUserSessions.admin,
             searchQuery: '',
             monthlyStats: [],
             selectedMonthKey: 'ALL',
+            agentsStatus: 'idle',
+            agentsError: null,
+            followUpsSelectedMonthKey: 'ALL',
+            followUpsStatus: 'idle',
+            followUpsError: null,
+            bookingsSelectedMonthKey: 'ALL',
+            bookingsStatus: 'idle',
+            bookingsError: null,
           });
         },
       };
     },
     {
       name: 'real-estate-lms-storage',
-      version: 2,
+      version: 5,
       migrate: (persistedState: unknown) => {
         const state = (persistedState || {}) as Record<string, unknown>;
         return {
           ...state,
           leads: [],
           monthlyStats: [],
+          agents: [],
+          followUps: [],
+          bookings: [],
         };
       },
       storage: createJSONStorage(() =>
@@ -974,11 +1470,10 @@ export const useLmsStore = create<LmsState>()(
       ),
       partialize: (state) => ({
         selectedMonthKey: state.selectedMonthKey,
+        followUpsSelectedMonthKey: state.followUpsSelectedMonthKey,
+        bookingsSelectedMonthKey: state.bookingsSelectedMonthKey,
         properties: state.properties,
-        agents: state.agents,
-        followUps: state.followUps,
         siteVisits: state.siteVisits,
-        bookings: state.bookings,
         currentUser: state.currentUser,
       }),
     }

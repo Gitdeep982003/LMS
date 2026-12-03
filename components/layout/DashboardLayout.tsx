@@ -1,15 +1,43 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Sidebar } from './Sidebar';
 import { Header } from './Header';
 import { Breadcrumbs } from './Breadcrumbs';
 import { ToastProvider } from '@/components/ui/toast';
+import { useLmsStore } from '@/store/useLmsStore';
 import { cn } from '@/lib/utils';
 
 export function DashboardLayout({ children }: { children: React.ReactNode }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
+  const {
+    agentsStatus,
+    fetchAgentsFromDb,
+    followUpsStatus,
+    fetchFollowUpsFromDb,
+    bookingsStatus,
+    fetchBookingsFromDb,
+  } = useLmsStore();
+
+  useEffect(() => {
+    if (agentsStatus === 'idle') {
+      fetchAgentsFromDb();
+    }
+    if (followUpsStatus === 'idle') {
+      fetchFollowUpsFromDb('ALL');
+    }
+    if (bookingsStatus === 'idle') {
+      fetchBookingsFromDb('ALL');
+    }
+  }, [
+    agentsStatus,
+    fetchAgentsFromDb,
+    followUpsStatus,
+    fetchFollowUpsFromDb,
+    bookingsStatus,
+    fetchBookingsFromDb,
+  ]);
 
   return (
     <ToastProvider>

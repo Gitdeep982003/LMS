@@ -10,10 +10,15 @@ export function generateId(prefix: string): string {
   return `${prefix}-${randomNum}`;
 }
 
+export { getLocalDateString, getCurrentMonthKey } from "@/lib/followup-helpers";
+
 export function formatDate(dateString?: string): string {
   if (!dateString) return "N/A";
   try {
-    const d = new Date(dateString);
+    const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateString.trim());
+    const d = ymdMatch
+      ? new Date(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]))
+      : new Date(dateString);
     if (isNaN(d.getTime())) return dateString;
     return d.toLocaleDateString("en-IN", {
       day: "2-digit",
